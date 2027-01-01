@@ -564,7 +564,7 @@ impl DashboardView {
 
         let mut tuning = TuningWorkspace::new();
         tuning.embedded = true;
-        let mut keyboard = KeyboardLightingView::new();
+        let mut keyboard = KeyboardLightingView::new(4, true);
         keyboard.embedded = true;
         let mut games = GamesLibraryView::new();
         games.embedded = true;
@@ -2471,7 +2471,9 @@ impl DashboardView {
             V5_TEXT_MUTED,
             None,
         )?;
-        let mid_fmt = axis_fmt.with_align(TextAlign::Center, VerticalAlign::Center);
+        let mid_fmt = axis_fmt
+            .clone()
+            .with_align(TextAlign::Center, VerticalAlign::Center);
         canvas.draw_text(
             "-30s",
             DipRect::new(plot.center_x() - 24.0, foot_y, 48.0, 16.0),
@@ -2689,6 +2691,199 @@ impl DashboardView {
             cpu: self.cpu_boost_slider.draft_value.round().clamp(0.0, 100.0) as u8,
             gpu: self.gpu_boost_slider.draft_value.round().clamp(0.0, 100.0) as u8,
         }]
+    }
+
+    fn embedded_bounds(pane: DipRect) -> DipRect {
+        DipRect::new(0.0, 0.0, pane.width, pane.height)
+    }
+
+    fn translate_to_pane(pt: DipPoint, pane: DipRect) -> DipPoint {
+        DipPoint::new(pt.x - pane.x, pt.y - pane.y)
+    }
+
+    fn dispatch_hw_mouse_move(
+        &self,
+        local_pt: DipPoint,
+        bounds: DipRect,
+        ctx: &ViewContext,
+    ) -> bool {
+        let hw_ctx = self.embedded_hw_ctx(ctx);
+        match self.active_tab {
+            DashboardRailTab::Scenario => self
+                .tuning
+                .borrow_mut()
+                .handle_pointer_move(local_pt, bounds, &hw_ctx),
+            DashboardRailTab::Lighting => self
+                .keyboard
+                .borrow_mut()
+                .handle_pointer_move(local_pt, bounds, &hw_ctx),
+            DashboardRailTab::Monitoring if self.monitoring_overlay_studio => self
+                .metrics
+                .borrow_mut()
+                .handle_pointer_move(local_pt, bounds, &hw_ctx),
+            DashboardRailTab::Games => self
+                .games
+                .borrow_mut()
+                .handle_pointer_move(local_pt, bounds, &hw_ctx),
+            DashboardRailTab::Settings => {
+                let surface = Self::settings_surface_for_sub_tab(self.settings_sub_tab);
+                let pane = DipRect::new(0.0, 0.0, bounds.width, bounds.height);
+                let sub_ctx = self.embedded_settings_ctx(ctx, surface, pane);
+                match self.settings_sub_tab {
+                    SettingsSubTab::General => self
+                        .settings_view
+                        .borrow_mut()
+                        .handle_pointer_move(local_pt, &sub_ctx),
+                    SettingsSubTab::Personalization => self
+                        .personalization_view
+                        .borrow_mut()
+                        .handle_pointer_move(local_pt, &sub_ctx),
+                    SettingsSubTab::Hotkeys => self
+                        .hotkeys_view
+                        .borrow_mut()
+                        .handle_pointer_move(local_pt, &sub_ctx),
+                    SettingsSubTab::Diagnostics => self
+                        .diagnostics_view
+                        .borrow_mut()
+                        .handle_pointer_move(local_pt, &sub_ctx),
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn dispatch_hw_mouse_down(
+        &self,
+        local_pt: DipPoint,
+        bounds: DipRect,
+        button: MouseButton,
+        ctx: &ViewContext,
+    ) -> Vec<ViewAction> {
+        let hw_ctx = self.embedded_hw_ctx(ctx);
+        match self.active_tab {
+            DashboardRailTab::Scenario => {
+                let _ = self
+                    .tuning
+                    .borrow_mut()
+                    .handle_pointer_down(local_pt, button, bounds, &hw_ctx);
+                self.drain_active_hw_actions()
+            }
+            DashboardRailTab::Lighting => {
+                let _ = self
+                    .keyboard
+                    .borrow_mut()
+                    .handle_pointer_down(local_pt, button, bounds, &hw_ctx);
+                self.drain_active_hw_actions()
+            }
+            DashboardRailTab::Monitoring if self.monitoring_overlay_studio => {
+                let _ = self
+                    .metrics
+                    .borrow_mut()
+                    .handle_pointer_down(local_pt, button, bounds, &hw_ctx);
+                self.drain_active_hw_actions()
+            }
+            DashboardRailTab::Games => {
+                let _ = self
+                    .games
+                    .borrow_mut()
+                    .handle_pointer_down(local_pt, button, bounds, &hw_ctx);
+                self.drain_active_hw_actions()
+            }
+            DashboardRailTab::Settings => {
+                let surface = Self::settings_surface_for_sub_tab(self.settings_sub_tab);
+                let pane = DipRect::new(0.0, 0.0, bounds.width, bounds.height);
+                let sub_ctx = self.embedded_settings_ctx(ctx, surface, pane);
+                match self.settings_sub_tab {
+                    SettingsSubTab::General => self
+                        .settings_view
+                        .borrow_mut()
+                        .handle_pointer_down(local_pt, button, &sub_ctx),
+                    SettingsSubTab::Personalization => self
+                        .personalization_view
+                        .borrow_mut()
+                        .handle_pointer_down(local_pt, button, &sub_ctx),
+                    SettingsSubTab::Hotkeys => self
+                        .hotkeys_view
+                        .borrow_mut()
+                        .handle_pointer_down(local_pt, button, &sub_ctx),
+                    SettingsSubTab::Diagnostics => self
+                        .diagnostics_view
+                        .borrow_mut()
+                        .handle_pointer_down(local_pt, button, &sub_ctx),
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn dispatch_hw_mouse_up(
+        &mut self,
+        local_pt: DipPoint,
+        bounds: DipRect,
+        button: MouseButton,
+        ctx: &ViewContext,
+    ) -> Vec<ViewAction> {
+        let hw_ctx = self.embedded_hw_ctx(ctx);
+        match self.active_tab {
+            DashboardRailTab::Scenario => {
+                let _ = self
+                    .tuning
+                    .borrow_mut()
+                    .handle_pointer_up(local_pt, button, bounds, &hw_ctx);
+                self.drain_active_hw_actions()
+            }
+            DashboardRailTab::Lighting => {
+                let _ = self
+                    .keyboard
+                    .borrow_mut()
+                    .handle_pointer_up(local_pt, button, bounds, &hw_ctx);
+                self.drain_active_hw_actions()
+            }
+            DashboardRailTab::Monitoring if self.monitoring_overlay_studio => {
+                let _ = self
+                    .metrics
+                    .borrow_mut()
+                    .handle_pointer_up(local_pt, button, bounds, &hw_ctx);
+                self.drain_active_hw_actions()
+            }
+            DashboardRailTab::Games => {
+                let _ = self
+                    .games
+                    .borrow_mut()
+                    .handle_pointer_up(local_pt, button, bounds, &hw_ctx);
+                self.drain_active_hw_actions()
+            }
+            DashboardRailTab::Settings => {
+                let surface = Self::settings_surface_for_sub_tab(self.settings_sub_tab);
+                let pane = DipRect::new(0.0, 0.0, bounds.width, bounds.height);
+                let sub_ctx = self.embedded_settings_ctx(ctx, surface, pane);
+                let actions = match self.settings_sub_tab {
+                    SettingsSubTab::General => self
+                        .settings_view
+                        .borrow_mut()
+                        .handle_pointer_up(local_pt, button, &sub_ctx),
+                    SettingsSubTab::Personalization => self
+                        .personalization_view
+                        .borrow_mut()
+                        .handle_pointer_up(local_pt, button, &sub_ctx),
+                    SettingsSubTab::Hotkeys => self
+                        .hotkeys_view
+                        .borrow_mut()
+                        .handle_pointer_up(local_pt, button, &sub_ctx),
+                    SettingsSubTab::Diagnostics => self
+                        .diagnostics_view
+                        .borrow_mut()
+                        .handle_pointer_up(local_pt, button, &sub_ctx),
+                };
+                for act in &actions {
+                    if let ViewAction::SelectSettingsSubTab(sub) = act {
+                        self.set_settings_sub_tab(*sub);
+                    }
+                }
+                actions
+            }
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -3489,7 +3684,7 @@ impl NativeView for DashboardView {
                     let mut btn = if active {
                         Button::primary(label)
                     } else {
-                        Button::new(label, ButtonVariant::Subtle)
+                        Button::new(label, ButtonVariant::Standard)
                     };
                     btn.state = st;
                     btn.automation_id = id.to_string();
@@ -3554,7 +3749,7 @@ impl NativeView for DashboardView {
                 let mut btn = if active {
                     Button::primary(&label)
                 } else {
-                    Button::new(&label, ButtonVariant::Subtle)
+                    Button::new(&label, ButtonVariant::Standard)
                 };
                 btn.state = st;
                 btn.automation_id = id.to_string();
@@ -3997,199 +4192,6 @@ impl NativeView for DashboardView {
         }
 
         Ok(())
-    }
-
-    fn embedded_bounds(pane: DipRect) -> DipRect {
-        DipRect::new(0.0, 0.0, pane.width, pane.height)
-    }
-
-    fn translate_to_pane(pt: DipPoint, pane: DipRect) -> DipPoint {
-        DipPoint::new(pt.x - pane.x, pt.y - pane.y)
-    }
-
-    fn dispatch_hw_mouse_move(
-        &self,
-        local_pt: DipPoint,
-        bounds: DipRect,
-        ctx: &ViewContext,
-    ) -> bool {
-        let hw_ctx = self.embedded_hw_ctx(ctx);
-        match self.active_tab {
-            DashboardRailTab::Scenario => self
-                .tuning
-                .borrow_mut()
-                .handle_pointer_move(local_pt, bounds, &hw_ctx),
-            DashboardRailTab::Lighting => self
-                .keyboard
-                .borrow_mut()
-                .handle_pointer_move(local_pt, bounds, &hw_ctx),
-            DashboardRailTab::Monitoring if self.monitoring_overlay_studio => self
-                .metrics
-                .borrow_mut()
-                .handle_pointer_move(local_pt, bounds, &hw_ctx),
-            DashboardRailTab::Games => self
-                .games
-                .borrow_mut()
-                .handle_pointer_move(local_pt, bounds, &hw_ctx),
-            DashboardRailTab::Settings => {
-                let surface = Self::settings_surface_for_sub_tab(self.settings_sub_tab);
-                let pane = DipRect::new(0.0, 0.0, bounds.width, bounds.height);
-                let sub_ctx = self.embedded_settings_ctx(ctx, surface, pane);
-                match self.settings_sub_tab {
-                    SettingsSubTab::General => self
-                        .settings_view
-                        .borrow_mut()
-                        .handle_pointer_move(local_pt, &sub_ctx),
-                    SettingsSubTab::Personalization => self
-                        .personalization_view
-                        .borrow_mut()
-                        .handle_pointer_move(local_pt, &sub_ctx),
-                    SettingsSubTab::Hotkeys => self
-                        .hotkeys_view
-                        .borrow_mut()
-                        .handle_pointer_move(local_pt, &sub_ctx),
-                    SettingsSubTab::Diagnostics => self
-                        .diagnostics_view
-                        .borrow_mut()
-                        .handle_pointer_move(local_pt, &sub_ctx),
-                }
-            }
-            _ => false,
-        }
-    }
-
-    fn dispatch_hw_mouse_down(
-        &self,
-        local_pt: DipPoint,
-        bounds: DipRect,
-        button: MouseButton,
-        ctx: &ViewContext,
-    ) -> Vec<ViewAction> {
-        let hw_ctx = self.embedded_hw_ctx(ctx);
-        match self.active_tab {
-            DashboardRailTab::Scenario => {
-                let _ = self
-                    .tuning
-                    .borrow_mut()
-                    .handle_pointer_down(local_pt, button, bounds, &hw_ctx);
-                self.drain_active_hw_actions()
-            }
-            DashboardRailTab::Lighting => {
-                let _ = self
-                    .keyboard
-                    .borrow_mut()
-                    .handle_pointer_down(local_pt, button, bounds, &hw_ctx);
-                self.drain_active_hw_actions()
-            }
-            DashboardRailTab::Monitoring if self.monitoring_overlay_studio => {
-                let _ = self
-                    .metrics
-                    .borrow_mut()
-                    .handle_pointer_down(local_pt, button, bounds, &hw_ctx);
-                self.drain_active_hw_actions()
-            }
-            DashboardRailTab::Games => {
-                let _ = self
-                    .games
-                    .borrow_mut()
-                    .handle_pointer_down(local_pt, button, bounds, &hw_ctx);
-                self.drain_active_hw_actions()
-            }
-            DashboardRailTab::Settings => {
-                let surface = Self::settings_surface_for_sub_tab(self.settings_sub_tab);
-                let pane = DipRect::new(0.0, 0.0, bounds.width, bounds.height);
-                let sub_ctx = self.embedded_settings_ctx(ctx, surface, pane);
-                match self.settings_sub_tab {
-                    SettingsSubTab::General => self
-                        .settings_view
-                        .borrow_mut()
-                        .handle_pointer_down(local_pt, button, &sub_ctx),
-                    SettingsSubTab::Personalization => self
-                        .personalization_view
-                        .borrow_mut()
-                        .handle_pointer_down(local_pt, button, &sub_ctx),
-                    SettingsSubTab::Hotkeys => self
-                        .hotkeys_view
-                        .borrow_mut()
-                        .handle_pointer_down(local_pt, button, &sub_ctx),
-                    SettingsSubTab::Diagnostics => self
-                        .diagnostics_view
-                        .borrow_mut()
-                        .handle_pointer_down(local_pt, button, &sub_ctx),
-                }
-            }
-            _ => Vec::new(),
-        }
-    }
-
-    fn dispatch_hw_mouse_up(
-        &mut self,
-        local_pt: DipPoint,
-        bounds: DipRect,
-        button: MouseButton,
-        ctx: &ViewContext,
-    ) -> Vec<ViewAction> {
-        let hw_ctx = self.embedded_hw_ctx(ctx);
-        match self.active_tab {
-            DashboardRailTab::Scenario => {
-                let _ = self
-                    .tuning
-                    .borrow_mut()
-                    .handle_pointer_up(local_pt, button, bounds, &hw_ctx);
-                self.drain_active_hw_actions()
-            }
-            DashboardRailTab::Lighting => {
-                let _ = self
-                    .keyboard
-                    .borrow_mut()
-                    .handle_pointer_up(local_pt, button, bounds, &hw_ctx);
-                self.drain_active_hw_actions()
-            }
-            DashboardRailTab::Monitoring if self.monitoring_overlay_studio => {
-                let _ = self
-                    .metrics
-                    .borrow_mut()
-                    .handle_pointer_up(local_pt, button, bounds, &hw_ctx);
-                self.drain_active_hw_actions()
-            }
-            DashboardRailTab::Games => {
-                let _ = self
-                    .games
-                    .borrow_mut()
-                    .handle_pointer_up(local_pt, button, bounds, &hw_ctx);
-                self.drain_active_hw_actions()
-            }
-            DashboardRailTab::Settings => {
-                let surface = Self::settings_surface_for_sub_tab(self.settings_sub_tab);
-                let pane = DipRect::new(0.0, 0.0, bounds.width, bounds.height);
-                let sub_ctx = self.embedded_settings_ctx(ctx, surface, pane);
-                let actions = match self.settings_sub_tab {
-                    SettingsSubTab::General => self
-                        .settings_view
-                        .borrow_mut()
-                        .handle_pointer_up(local_pt, button, &sub_ctx),
-                    SettingsSubTab::Personalization => self
-                        .personalization_view
-                        .borrow_mut()
-                        .handle_pointer_up(local_pt, button, &sub_ctx),
-                    SettingsSubTab::Hotkeys => self
-                        .hotkeys_view
-                        .borrow_mut()
-                        .handle_pointer_up(local_pt, button, &sub_ctx),
-                    SettingsSubTab::Diagnostics => self
-                        .diagnostics_view
-                        .borrow_mut()
-                        .handle_pointer_up(local_pt, button, &sub_ctx),
-                };
-                for act in &actions {
-                    if let ViewAction::SelectSettingsSubTab(sub) = act {
-                        self.set_settings_sub_tab(*sub);
-                    }
-                }
-                actions
-            }
-            _ => Vec::new(),
-        }
     }
 
     fn set_motion_allowed(&mut self, allowed: bool) {

@@ -1514,8 +1514,8 @@ impl HwViewSurface for GamesLibraryView {
         if self.settings_popover_open || self.menu.is_some() {
             return false;
         }
-        self.pointer
-            .wheel(&mut self.grid, self.layout(bounds).grid, pt, delta)
+        let grid_rect = self.layout(bounds).grid;
+        self.pointer.wheel(&mut self.grid, grid_rect, pt, delta)
     }
 
     fn handle_pointer_leave(&mut self) {
@@ -1859,7 +1859,7 @@ impl HwViewSurface for GamesLibraryView {
         add_btn.state.pressed = self.pressed == Some(Target::Add);
         add_btn.draw(canvas, l.add, theme, loc)?;
         if self.embedded {
-            let mut gear_btn = Button::standard("");
+            let mut gear_btn = Button::new("", ButtonVariant::Standard);
             gear_btn.icon_key = Some("Lucide.Settings");
             gear_btn.automation_id = "Games.BtnSettings".to_string();
             gear_btn.state.hovered = self.hover == Some(Target::Gear) || self.settings_popover_open;

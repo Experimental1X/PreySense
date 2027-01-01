@@ -6380,6 +6380,7 @@ impl AppRuntimeCore {
                 s.boot_logo_format = probe.active_format.map(|f| f.label().to_owned());
                 s.boot_logo_path = probe
                     .esp_oem_dir
+                    .clone()
                     .zip(probe.active_format)
                     .map(|(dir, fmt)| dir.join(fmt.target_file_name()));
                 s.boot_logo_max_dimensions = (probe.max_width > 0 && probe.max_height > 0)
