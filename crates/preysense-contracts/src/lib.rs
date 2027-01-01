@@ -19,8 +19,8 @@ pub mod transport_health;
 pub use capability::{RuntimeCapabilityDescriptor, RuntimeCapabilityState};
 pub use clock::{Clock, FakeClock, SystemClock};
 pub use domain::{
-    ApplicationTheme, FanControlMethod, FanControlMode, GpuModeTile, GpuMuxMode, GpuSensorSupply,
-    ModeKeyBehavior, OverlayTheme, PowerMode, PowerSourceKind, TemperatureUnit,
+    ApplicationTheme, FanControlMethod, FanControlMode, GpuModeTile, GpuMuxMode, GpuOc,
+    GpuSensorSupply, ModeKeyBehavior, OverlayTheme, PowerMode, PowerSourceKind, TemperatureUnit,
     UpdateCheckFrequency,
 };
 pub use lifecycle::{ManagedSubsystem, StartupTier, SubsystemLifecycleState};

@@ -559,6 +559,8 @@ impl<B: HardwareBackend + 'static> HardwareCoordinator<B> {
         match self.backend.write_power_mode(mode) {
             Ok(actual) => {
                 self.state.power_mode.confirm(actual, generation);
+                // Mode switches (especially legacy Turbo <-> Balanced/Eco) can change firmware fan mode.
+                self.state.fan_mode.confirmed = None;
                 let _ = self.event_tx.try_send(HardwareEvent::PowerModeChanged {
                     mode: actual,
                     generation,

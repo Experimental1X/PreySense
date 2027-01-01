@@ -96,7 +96,9 @@ pub(super) fn probe_cool_boost_on(rt: &mut HardwareRuntime) -> Option<bool> {
     probe_cool_boost_with(&product_name, Some(&apge_path), session.as_mut())
 }
 
-fn read_overdrive_restore(rt: &mut HardwareRuntime) -> Result<OverdriveRestore, HardwareBackendError> {
+fn read_overdrive_restore(
+    rt: &mut HardwareRuntime,
+) -> Result<OverdriveRestore, HardwareBackendError> {
     match rt.coordinator_mut().backend_mut().read_lcd_overdrive()? {
         Some(actual) => Ok(OverdriveRestore::Supported(actual)),
         None => Ok(OverdriveRestore::Unsupported),
@@ -136,11 +138,17 @@ fn record_command_result(
     match outcome {
         CommandOutcome::Applied | CommandOutcome::NoOp => true,
         CommandOutcome::Unsupported => {
-            skipped.push(format!("{item} ({})", format_command_issue(outcome, detail)));
+            skipped.push(format!(
+                "{item} ({})",
+                format_command_issue(outcome, detail)
+            ));
             false
         }
         _ => {
-            failures.push(format!("{item} ({})", format_command_issue(outcome, detail)));
+            failures.push(format!(
+                "{item} ({})",
+                format_command_issue(outcome, detail)
+            ));
             false
         }
     }
@@ -320,47 +328,56 @@ fn restore(
     let backend = rt.coordinator_mut().backend_mut();
     let mut raw = backend.read_power_mode_byte();
     let mut modes = backend.probe_supported_power_modes();
-    let supported_mode = |raw: &Result<u8, HardwareBackendError>, modes: &[PowerMode]| {
-        raw.as_ref()
-            .ok()
-            .and_then(|&b| PowerMode::from_wmi_byte(b))
-            .filter(|mode| modes.contains(mode))
-    };
-    let mut mode = supported_mode(&raw, &modes);
+    let mut mode;
     let mut mode_written = false;
-    // Give the provider one chance to finish starting or switching modes.
-    if source != PowerSourceKind::Unknown && mode.is_none() {
-        std::thread::sleep(MODE_SETTLE);
-        raw = backend.read_power_mode_byte();
-        if modes.is_empty() {
-            modes = backend.probe_supported_power_modes();
+    if backend.is_legacy_mode_fallback_active() {
+        mode = backend.read_power_mode().ok().filter(|m| modes.contains(m));
+        if source != PowerSourceKind::Unknown && mode.is_none() {
+            std::thread::sleep(MODE_SETTLE);
+            mode = backend.read_power_mode().ok().filter(|m| modes.contains(m));
         }
+    } else {
+        let supported_mode = |raw: &Result<u8, HardwareBackendError>, modes: &[PowerMode]| {
+            raw.as_ref()
+                .ok()
+                .and_then(|&b| PowerMode::from_wmi_byte(b))
+                .filter(|mode| modes.contains(mode))
+        };
         mode = supported_mode(&raw, &modes);
-        if mode.is_none() {
-            match raw {
-                Err(err) => failures.push(format!(
-                    "power mode discovery unavailable after retry ({})",
-                    compact_log_reason(&err.to_string())
-                )),
-                Ok(byte) => match rt.recover_balanced_mode(raw_source) {
-                    Ok(Some(current)) => mode = Some(current),
-                    Ok(None) => {
-                        mode = settled_mode(rt, PowerMode::Balanced)
-                            .filter(|&actual| actual == PowerMode::Balanced);
-                        if mode.is_some() {
-                            mode_written = true;
-                            recovered_from = Some(byte);
-                        } else {
-                            failures.push(format!(
-                                "WMI mode 0x{byte:02X} recovery to Balanced failed to settle"
-                            ));
-                        }
-                    }
+        // Give the provider one chance to finish starting or switching modes.
+        if source != PowerSourceKind::Unknown && mode.is_none() {
+            std::thread::sleep(MODE_SETTLE);
+            raw = backend.read_power_mode_byte();
+            if modes.is_empty() {
+                modes = backend.probe_supported_power_modes();
+            }
+            mode = supported_mode(&raw, &modes);
+            if mode.is_none() {
+                match raw {
                     Err(err) => failures.push(format!(
-                        "WMI mode 0x{byte:02X} recovery to Balanced failed ({})",
+                        "power mode discovery unavailable after retry ({})",
                         compact_log_reason(&err.to_string())
                     )),
-                },
+                    Ok(byte) => match rt.recover_balanced_mode(raw_source) {
+                        Ok(Some(current)) => mode = Some(current),
+                        Ok(None) => {
+                            mode = settled_mode(rt, PowerMode::Balanced)
+                                .filter(|&actual| actual == PowerMode::Balanced);
+                            if mode.is_some() {
+                                mode_written = true;
+                                recovered_from = Some(byte);
+                            } else {
+                                failures.push(format!(
+                                    "WMI mode 0x{byte:02X} recovery to Balanced failed to settle"
+                                ));
+                            }
+                        }
+                        Err(err) => failures.push(format!(
+                            "WMI mode 0x{byte:02X} recovery to Balanced failed ({})",
+                            compact_log_reason(&err.to_string())
+                        )),
+                    },
+                }
             }
         }
     }
@@ -569,29 +586,32 @@ impl AppRuntimeCore {
         }
         let needs_write = self.store.read(|cfg| match state {
             OverdriveRestore::Supported(enabled) => {
-                !matches!(cfg.display.lcd_overdrive_supported, SparseField::Value(true))
-                    || cfg.display.lcd_overdrive_enabled != enabled
-            }
-            OverdriveRestore::Unsupported => {
                 !matches!(
                     cfg.display.lcd_overdrive_supported,
-                    SparseField::Value(false)
-                )
+                    SparseField::Value(true)
+                ) || cfg.display.lcd_overdrive_enabled != enabled
             }
+            OverdriveRestore::Unsupported => !matches!(
+                cfg.display.lcd_overdrive_supported,
+                SparseField::Value(false)
+            ),
         });
         if needs_write {
-            if let Err(err) = self.store.mark_dirty_update(Instant::now(), |cfg| match state {
-                OverdriveRestore::Supported(enabled) => {
-                    cfg.display.lcd_overdrive_supported = SparseField::Value(true);
-                    cfg.display.lcd_overdrive_enabled = enabled;
-                }
-                OverdriveRestore::Unsupported => {
-                    cfg.display.lcd_overdrive_supported = SparseField::Value(false);
-                }
-            }) {
-                self.log.logger().warn(&format!(
-                    "Failed to persist LCD overdrive detection: {err}"
-                ));
+            if let Err(err) = self
+                .store
+                .mark_dirty_update(Instant::now(), |cfg| match state {
+                    OverdriveRestore::Supported(enabled) => {
+                        cfg.display.lcd_overdrive_supported = SparseField::Value(true);
+                        cfg.display.lcd_overdrive_enabled = enabled;
+                    }
+                    OverdriveRestore::Unsupported => {
+                        cfg.display.lcd_overdrive_supported = SparseField::Value(false);
+                    }
+                })
+            {
+                self.log
+                    .logger()
+                    .warn(&format!("Failed to persist LCD overdrive detection: {err}"));
             }
             if self.windows.is_visible(WindowSurfaceId::Settings) {
                 self.sync_open_window_snapshots(WindowSurfaceId::Settings);
@@ -600,7 +620,10 @@ impl AppRuntimeCore {
     }
 
     pub(super) fn begin_session_restore(&mut self, resume: bool) {
-        if self.simulate_mode || self.shut_down || self.suspended || self.session_restore_rx.is_some()
+        if self.simulate_mode
+            || self.shut_down
+            || self.suspended
+            || self.session_restore_rx.is_some()
         {
             return;
         }
@@ -876,7 +899,9 @@ mod tests {
             ) -> Result<WmiObject, WmiError> {
                 let input = inputs.first().and_then(|(_, v)| v.as_u64());
                 let value = match (method, input) {
-                    ("GetGamingMiscSetting", Some(0x0b)) if std::mem::take(&mut self.first_read) => {
+                    ("GetGamingMiscSetting", Some(0x0b))
+                        if std::mem::take(&mut self.first_read) =>
+                    {
                         return Err(WmiError::NotFound("provider starting".into()));
                     }
                     ("GetGamingMiscSetting", Some(0x0b)) if self.mode == PowerMode::Eco => {
@@ -898,7 +923,8 @@ mod tests {
                     _ => return Err(WmiError::NotFound("unsupported".into())),
                 };
                 let mut out = WmiObject::default();
-                out.properties.insert("gmOutput".into(), WmiValue::U64(value));
+                out.properties
+                    .insert("gmOutput".into(), WmiValue::U64(value));
                 Ok(out)
             }
         }
@@ -947,11 +973,13 @@ mod tests {
         assert_eq!(core.state.dashboard_model.active_mode, PowerMode::Eco);
         assert!(core.auto_refresh_retry_pending);
         let mode = core.state.active_mode;
-        let tuning = core.store.read(|cfg| {
-            Overrides::from_mode(cfg.profiles.mode(mode_config_key(mode)))
-        });
+        let tuning = core
+            .store
+            .read(|cfg| Overrides::from_mode(cfg.profiles.mode(mode_config_key(mode))));
         assert_eq!(
-            tuning.windows.unwrap_or_else(|| windows_power::default_for(mode)),
+            tuning
+                .windows
+                .unwrap_or_else(|| windows_power::default_for(mode)),
             WindowsPowerMode::Efficiency
         );
         assert!(mode_tuning::limit_command(tuning).is_none());
@@ -1041,7 +1069,9 @@ mod tests {
         let (warn, info) = format_restore_messages(&report);
         let warn = warn.expect("warning expected");
         assert!(warn.contains("startup, source=Ac, mode=Balanced, saved=yes"));
-        assert!(warn.contains("battery control (temporarily unavailable: Battery state unavailable)"));
+        assert!(
+            warn.contains("battery control (temporarily unavailable: Battery state unavailable)")
+        );
         assert!(warn.contains("power mode (Rejected: policy check failed)"));
         assert!(!warn.contains('\n'));
 
@@ -1063,7 +1093,10 @@ mod tests {
         }
         report.recovered_from = Some(0x02);
         let (_, info) = format_restore_messages(&report);
-        assert!(info.unwrap().contains("to Balanced and verified advanced CPU tuning"));
+        assert!(
+            info.unwrap()
+                .contains("to Balanced and verified advanced CPU tuning")
+        );
     }
 
     #[test]
@@ -1141,7 +1174,10 @@ mod tests {
         );
         assert_eq!(
             seq.calls,
-            vec![WMI_APGE_COOL_BOOST_KIND_QUERY, WMI_APGE_COOL_BOOST_STATE_QUERY]
+            vec![
+                WMI_APGE_COOL_BOOST_KIND_QUERY,
+                WMI_APGE_COOL_BOOST_STATE_QUERY
+            ]
         );
 
         let mut wrong_kind = SeqWmi {
@@ -1193,14 +1229,13 @@ mod tests {
             .update(|cfg| {
                 cfg.display.lcd_overdrive_supported = SparseField::Value(true);
                 cfg.display.lcd_overdrive_enabled = true;
-                cfg.profiles.cpu_thermal_limit = Some(
-                    preysense_config::schema::CpuThermalLimitSettings {
+                cfg.profiles.cpu_thermal_limit =
+                    Some(preysense_config::schema::CpuThermalLimitSettings {
                         enabled: true,
                         target_celsius: Some(90),
                         restore_pending: true,
                         baseline: None,
-                    },
-                );
+                    });
             })
             .expect("seed config");
         core.open_window(WindowSurfaceId::Settings);
@@ -1238,7 +1273,10 @@ mod tests {
         assert!(core.session_restore_pending_source);
         assert_eq!(core.cool_boost_supported, Some(true));
         core.store.read(|cfg| {
-            assert_eq!(cfg.display.lcd_overdrive_supported, SparseField::Value(false));
+            assert_eq!(
+                cfg.display.lcd_overdrive_supported,
+                SparseField::Value(false)
+            );
             let thermal = cfg.profiles.cpu_thermal_limit.as_ref().expect("thermal");
             assert!(!thermal.restore_pending);
             assert!(thermal.enabled);
@@ -1273,7 +1311,10 @@ mod tests {
         );
         assert!(!core.session_restore_pending_source);
         core.store.read(|cfg| {
-            assert_eq!(cfg.display.lcd_overdrive_supported, SparseField::Value(false));
+            assert_eq!(
+                cfg.display.lcd_overdrive_supported,
+                SparseField::Value(false)
+            );
         });
 
         core.shutdown();

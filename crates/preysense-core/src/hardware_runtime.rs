@@ -35,7 +35,7 @@ use std::time::Duration;
 use preysense_contracts::{
     BatteryCalibrationCapability as ContractBatteryCalibrationCapability, BatteryCalibrationState,
     BatteryTelemetry, Clock, CommandEnvelope, CommandOutcome, CommandResult, CpuTelemetry,
-    FanCommand, FanControlMode, FanTelemetry, GpuModeTile, GpuMuxMode, GpuSensorSupply,
+    FanCommand, FanControlMode, FanTelemetry, GpuModeTile, GpuMuxMode, GpuOc, GpuSensorSupply,
     GpuTelemetry, HardwareBackend, HardwareBackendError, HardwareCommand, HardwareEvent,
     HardwareTransactionPlan, HardwareTransactionReport, PowerMode, PowerSourceKind, RequestId,
     ResolvedHardwarePolicy, RuntimeCapabilityDescriptor, StateGeneration, StepRecoveryKind,
@@ -119,7 +119,9 @@ use crate::fans::software_loop::{
     SoftwareFanActuatorMode, SoftwareFanLoop, SoftwareFanTickDecision,
 };
 use crate::fans::types::{EcFanPolicy, FanCurveProfile, FanReferenceIdentity};
-use crate::fans::wmi_fallback::{self, WmiFanGroup, WmiFanMode};
+use crate::fans::wmi_fallback::{
+    self, WMI_MISC_GPU_OC, WMI_MISC_TURBO_FLAG, WMI_TURBO_LED_QUERY, WmiFanGroup, WmiFanMode,
+};
 use crate::gpu_switch::{self, GpuSwitchHw, GpuSwitchOutcome};
 use crate::orchestrator::{
     DEFAULT_EVENT_QUEUE_CAPACITY, HardwareCoordinator, TransactionStepHandler, execute_transaction,
@@ -269,8 +271,7 @@ impl NativeWmiGate {
             if self.stalled.get().is_some() {
                 return Err(WmiError::Stalled { operation });
             }
-            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
-            else {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
                 return Err(WmiError::Operation {
                     operation,
                     message: busy_message.into(),
@@ -1497,6 +1498,17 @@ impl SessionBaselines {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct LegacyModeCaps {
+    probed: bool,
+    enabled: bool,
+    turbo_flag: bool,
+    turbo_led: bool,
+    gpu_oc: bool,
+    misc_power_mode: bool,
+    advertised_native_modes: Vec<PowerMode>,
+}
+
 struct SharedWmiSlot {
     session: Option<Box<dyn SendWmiSession>>,
     factory: Option<WmiSessionFactory>,
@@ -1709,6 +1721,9 @@ pub struct ProductionHardwareBackend {
     wmi_fan_present_mask: Option<u32>,
     wmi_fan_fallback_active: bool,
     wmi_fan_last_pct: Option<[u8; 2]>,
+    legacy_mode_caps: LegacyModeCaps,
+    last_wmi_fan_fallback_trace: Option<String>,
+    last_legacy_mode_trace: Option<String>,
     baselines: SessionBaselines,
     shared_driver: Arc<Mutex<Option<Arc<DriverBackend>>>>,
     shared_wmi: Arc<Mutex<SharedWmiSlot>>,
@@ -1822,6 +1837,9 @@ impl ProductionHardwareBackend {
             wmi_fan_present_mask: None,
             wmi_fan_fallback_active: false,
             wmi_fan_last_pct: None,
+            legacy_mode_caps: LegacyModeCaps::default(),
+            last_wmi_fan_fallback_trace: None,
+            last_legacy_mode_trace: None,
             baselines: SessionBaselines::default(),
             shared_driver,
             shared_wmi,
@@ -1968,8 +1986,7 @@ impl ProductionHardwareBackend {
 
     /// Returns the currently verified discovery addresses `(eram_base, mchbar_base, fan_variant_bit)`.
     pub fn discovery_cache_snapshot(&self) -> (Option<u64>, Option<u64>, Option<i32>) {
-        let variant = (self.baselines.fan_variant_source
-            == FanVariantSource::DirectEcXramSelector)
+        let variant = (self.baselines.fan_variant_source == FanVariantSource::DirectEcXramSelector)
             .then_some(self.config.fan_variant_bit);
         (
             self.baselines.verified_eram_base,
@@ -2075,6 +2092,9 @@ impl ProductionHardwareBackend {
         self.wmi_fan_present_mask = None;
         self.wmi_fan_fallback_active = false;
         self.wmi_fan_last_pct = None;
+        self.legacy_mode_caps = LegacyModeCaps::default();
+        self.last_wmi_fan_fallback_trace = None;
+        self.last_legacy_mode_trace = None;
         self.baselines.fan_variant_source = FanVariantSource::None;
         self.baselines.cool_boost_probe_cached = None;
         self.baselines.cached_supported_modes = None;
@@ -2394,8 +2414,62 @@ impl ProductionHardwareBackend {
                 Ok(out) => {
                     let mask = ((out >> 8) & 0xFF) as u8;
                     let modes = parse_supported_profiles_mask(mask);
-                    if !modes.is_empty() {
-                        (modes, false)
+                    if self.fan_profile.is_some() || modes.contains(&PowerMode::Turbo) {
+                        if !modes.is_empty() {
+                            (modes, false)
+                        } else {
+                            match self.exec_gaming_wmi(
+                                wmi_defs::METHOD_GET_MISC_SETTING,
+                                WMI_MISC_POWER_MODE,
+                            ) {
+                                Ok(_) => (PowerMode::ALL.to_vec(), true),
+                                Err(e @ HardwareBackendError::TemporarilyUnavailable(_)) => {
+                                    return Err(e);
+                                }
+                                Err(err) => {
+                                    return Err(HardwareBackendError::TemporarilyUnavailable(
+                                        format!(
+                                            "Could not query supported firmware performance modes: {err}"
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    } else {
+                        let legacy = self.probe_legacy_mode_caps(modes.clone())?;
+                        if legacy.enabled {
+                            (wmi_fallback::legacy_supported_modes(), false)
+                        } else if !modes.is_empty() {
+                            (modes, false)
+                        } else {
+                            match self.exec_gaming_wmi(
+                                wmi_defs::METHOD_GET_MISC_SETTING,
+                                WMI_MISC_POWER_MODE,
+                            ) {
+                                Ok(_) => (PowerMode::ALL.to_vec(), true),
+                                Err(e @ HardwareBackendError::TemporarilyUnavailable(_)) => {
+                                    return Err(e);
+                                }
+                                Err(err) => {
+                                    return Err(HardwareBackendError::TemporarilyUnavailable(
+                                        format!(
+                                            "Could not query supported firmware performance modes: {err}"
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e @ HardwareBackendError::TemporarilyUnavailable(_)) => return Err(e),
+                Err(_) => {
+                    let legacy_enabled = if self.fan_profile.is_none() {
+                        self.probe_legacy_mode_caps(Vec::new())?.enabled
+                    } else {
+                        false
+                    };
+                    if legacy_enabled {
+                        (wmi_fallback::legacy_supported_modes(), false)
                     } else {
                         match self
                             .exec_gaming_wmi(wmi_defs::METHOD_GET_MISC_SETTING, WMI_MISC_POWER_MODE)
@@ -2412,20 +2486,6 @@ impl ProductionHardwareBackend {
                         }
                     }
                 }
-                Err(e @ HardwareBackendError::TemporarilyUnavailable(_)) => return Err(e),
-                Err(_) => {
-                    match self
-                        .exec_gaming_wmi(wmi_defs::METHOD_GET_MISC_SETTING, WMI_MISC_POWER_MODE)
-                    {
-                        Ok(_) => (PowerMode::ALL.to_vec(), true),
-                        Err(e @ HardwareBackendError::TemporarilyUnavailable(_)) => return Err(e),
-                        Err(err) => {
-                            return Err(HardwareBackendError::TemporarilyUnavailable(format!(
-                                "Could not query supported firmware performance modes: {err}"
-                            )));
-                        }
-                    }
-                }
             };
             if !parsed.is_empty() {
                 self.baselines.cached_supported_modes = Some(parsed);
@@ -2437,6 +2497,393 @@ impl ProductionHardwareBackend {
             .cached_supported_modes
             .as_deref()
             .unwrap_or(&[]))
+    }
+
+    fn probe_legacy_mode_caps(
+        &mut self,
+        advertised_native_modes: Vec<PowerMode>,
+    ) -> Result<LegacyModeCaps, HardwareBackendError> {
+        if self.fan_profile.is_some() {
+            return Ok(LegacyModeCaps::default());
+        }
+        if self.legacy_mode_caps.probed {
+            return Ok(self.legacy_mode_caps.clone());
+        }
+        if !self.has_wmi_configured() || self.config.wmi_gaming_object_path.is_empty() {
+            return Ok(LegacyModeCaps::default());
+        }
+        let mut caps = LegacyModeCaps {
+            probed: true,
+            advertised_native_modes,
+            ..LegacyModeCaps::default()
+        };
+        match self.exec_gaming_wmi(wmi_defs::METHOD_GET_MISC_SETTING, WMI_MISC_TURBO_FLAG) {
+            Ok(out) => {
+                caps.turbo_flag = wmi_fallback::decode_turbo_flag(out).is_some();
+            }
+            Err(e @ HardwareBackendError::TemporarilyUnavailable(_)) => return Err(e),
+            Err(_) => {}
+        }
+        match self.exec_gaming_wmi(wmi_fallback::METHOD_GET_GAMING_LED, WMI_TURBO_LED_QUERY) {
+            Ok(out) => {
+                caps.turbo_led = wmi_fallback::decode_turbo_led(out).is_some();
+            }
+            Err(e @ HardwareBackendError::TemporarilyUnavailable(_)) => return Err(e),
+            Err(_) => {}
+        }
+        match self.exec_gaming_wmi(wmi_defs::METHOD_GET_MISC_SETTING, WMI_MISC_GPU_OC) {
+            Ok(out) => {
+                caps.gpu_oc = wmi_fallback::decode_gpu_oc_supported(out);
+            }
+            Err(e @ HardwareBackendError::TemporarilyUnavailable(_)) => return Err(e),
+            Err(_) => {}
+        }
+        caps.enabled = caps.turbo_flag || caps.turbo_led || caps.gpu_oc;
+        if caps.enabled {
+            match self.exec_gaming_wmi(wmi_defs::METHOD_GET_MISC_SETTING, WMI_MISC_POWER_MODE) {
+                Ok(out) => {
+                    caps.misc_power_mode = PowerMode::from_wmi_byte((out >> 8) as u8).is_some();
+                }
+                Err(e @ HardwareBackendError::TemporarilyUnavailable(_)) => return Err(e),
+                Err(_) => {}
+            }
+        }
+        self.legacy_mode_caps = caps.clone();
+        Ok(caps)
+    }
+
+    pub fn is_legacy_mode_fallback_active(&self) -> bool {
+        self.legacy_mode_caps.enabled
+    }
+
+    pub fn last_wmi_fan_fallback_trace(&self) -> Option<&str> {
+        self.last_wmi_fan_fallback_trace.as_deref()
+    }
+
+    pub fn last_legacy_mode_trace(&self) -> Option<&str> {
+        self.last_legacy_mode_trace.as_deref()
+    }
+
+    fn read_legacy_turbo_flag(&mut self) -> Result<Option<bool>, HardwareBackendError> {
+        if !self.legacy_mode_caps.turbo_flag {
+            return Ok(None);
+        }
+        let out = self.exec_gaming_wmi(wmi_defs::METHOD_GET_MISC_SETTING, WMI_MISC_TURBO_FLAG)?;
+        Ok(wmi_fallback::decode_turbo_flag(out))
+    }
+
+    fn read_legacy_turbo_led(&mut self) -> Result<Option<bool>, HardwareBackendError> {
+        if !self.legacy_mode_caps.turbo_led {
+            return Ok(None);
+        }
+        let out = self.exec_gaming_wmi(wmi_fallback::METHOD_GET_GAMING_LED, WMI_TURBO_LED_QUERY)?;
+        Ok(wmi_fallback::decode_turbo_led(out))
+    }
+
+    fn read_legacy_gpu_oc(&mut self) -> Result<Option<GpuOc>, HardwareBackendError> {
+        if !self.legacy_mode_caps.gpu_oc {
+            return Ok(None);
+        }
+        let out = self.exec_gaming_wmi(wmi_defs::METHOD_GET_MISC_SETTING, WMI_MISC_GPU_OC)?;
+        Ok(wmi_fallback::decode_gpu_oc(out))
+    }
+
+    fn read_legacy_power_mode(&mut self) -> Result<PowerMode, HardwareBackendError> {
+        let turbo_active = if self.legacy_mode_caps.turbo_flag {
+            match self.read_legacy_turbo_flag() {
+                Ok(Some(v)) => v,
+                Ok(None) | Err(_) => self.read_legacy_turbo_led()?.unwrap_or(false),
+            }
+        } else {
+            self.read_legacy_turbo_led()?.unwrap_or(false)
+        };
+        if turbo_active {
+            return Ok(PowerMode::Turbo);
+        }
+        if let Ok(Some(GpuOc::Faster)) = self.read_legacy_gpu_oc() {
+            return Ok(PowerMode::Performance);
+        }
+        if self.legacy_mode_caps.misc_power_mode
+            && let Ok(raw) = self.read_power_mode_byte()
+            && let Some(mode) = PowerMode::from_wmi_byte(raw)
+        {
+            return match mode {
+                PowerMode::Eco | PowerMode::Quiet | PowerMode::Balanced => Ok(mode),
+                PowerMode::Performance => {
+                    if self.legacy_mode_caps.gpu_oc {
+                        Ok(PowerMode::Balanced)
+                    } else {
+                        Ok(PowerMode::Performance)
+                    }
+                }
+                PowerMode::Turbo => {
+                    if !self.legacy_mode_caps.turbo_flag && !self.legacy_mode_caps.turbo_led {
+                        Ok(PowerMode::Turbo)
+                    } else {
+                        Ok(PowerMode::Balanced)
+                    }
+                }
+            };
+        }
+        Ok(PowerMode::Balanced)
+    }
+
+    fn write_legacy_turbo_flag(
+        &mut self,
+        enable: bool,
+    ) -> Result<Option<u64>, HardwareBackendError> {
+        if !self.legacy_mode_caps.turbo_flag {
+            return Ok(None);
+        }
+        if self.read_legacy_turbo_flag()? == Some(enable) {
+            return Ok(None);
+        }
+        let payload = wmi_fallback::encode_turbo_flag(enable);
+        self.exec_gaming_wmi(wmi_defs::METHOD_SET_MISC_SETTING, payload)?;
+        Ok(Some(payload))
+    }
+
+    fn write_legacy_turbo_led(
+        &mut self,
+        enable: bool,
+    ) -> Result<Option<u64>, HardwareBackendError> {
+        if !self.legacy_mode_caps.turbo_led {
+            return Ok(None);
+        }
+        if self.read_legacy_turbo_led()? == Some(enable) {
+            return Ok(None);
+        }
+        let payload = wmi_fallback::encode_turbo_led(enable);
+        self.exec_gaming_wmi(wmi_fallback::METHOD_SET_GAMING_LED, payload)?;
+        Ok(Some(payload))
+    }
+
+    fn write_legacy_gpu_oc(
+        &mut self,
+        target: GpuOc,
+        allow_turbo_oc: bool,
+    ) -> Result<Option<u64>, HardwareBackendError> {
+        if !self.legacy_mode_caps.gpu_oc {
+            return Ok(None);
+        }
+        let effective = wmi_fallback::effective_gpu_oc(target, allow_turbo_oc);
+        if self.read_legacy_gpu_oc()? == Some(effective) {
+            return Ok(None);
+        }
+        let payload = wmi_fallback::encode_gpu_oc(effective);
+        self.exec_gaming_wmi(wmi_defs::METHOD_SET_MISC_SETTING, payload)?;
+        Ok(Some(payload))
+    }
+
+    fn write_legacy_misc_mode_if_needed(
+        &mut self,
+        target_byte: u8,
+    ) -> Result<Option<u64>, HardwareBackendError> {
+        if !self.legacy_mode_caps.misc_power_mode {
+            return Ok(None);
+        }
+        if self.read_power_mode_byte().ok() == Some(target_byte) {
+            return Ok(None);
+        }
+        let payload = WMI_MISC_POWER_MODE | (u64::from(target_byte) << 8);
+        self.exec_gaming_wmi(wmi_defs::METHOD_SET_MISC_SETTING, payload)?;
+        Ok(Some(payload))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rollback_legacy_power_mode(
+        &mut self,
+        prev_turbo_flag: Option<bool>,
+        prev_turbo_led: Option<bool>,
+        prev_gpu_oc: Option<GpuOc>,
+        prev_misc_mode: Option<u8>,
+        prev_fan_mode: Option<FanControlMode>,
+        prev_wmi_fan_fallback: (bool, Option<[u8; 2]>),
+    ) {
+        let turbo_was_on = prev_turbo_flag.unwrap_or(false);
+        if let Some(oc) = prev_gpu_oc {
+            let _ = self.write_legacy_gpu_oc(oc, turbo_was_on);
+        }
+        if let Some(flag) = prev_turbo_flag {
+            let _ = self.write_legacy_turbo_flag(flag);
+        }
+        if let Some(led) = prev_turbo_led {
+            let _ = self.write_legacy_turbo_led(led);
+        }
+        if let Some(mode_byte) = prev_misc_mode {
+            let _ = self.write_legacy_misc_mode_if_needed(mode_byte);
+        }
+        if prev_wmi_fan_fallback.0
+            && let Some([cpu, gpu]) = prev_wmi_fan_fallback.1
+        {
+            let _ = self.set_wmi_fan_boost_fallback(cpu, gpu);
+        } else if prev_fan_mode == Some(FanControlMode::Max) {
+            let _ = self.set_fan_mode(FanControlMode::Max);
+        } else if prev_fan_mode == Some(FanControlMode::Auto) || turbo_was_on {
+            let _ = self.set_fan_mode(FanControlMode::Auto);
+        }
+    }
+
+    fn apply_legacy_power_mode(
+        &mut self,
+        mode: PowerMode,
+    ) -> Result<PowerMode, HardwareBackendError> {
+        let caps = self.legacy_mode_caps.clone();
+        let prev_turbo_flag = self.read_legacy_turbo_flag().ok().flatten();
+        let prev_turbo_led = self.read_legacy_turbo_led().ok().flatten();
+        let prev_gpu_oc = self.read_legacy_gpu_oc().ok().flatten();
+        let prev_misc_mode = if caps.misc_power_mode {
+            self.read_power_mode_byte().ok()
+        } else {
+            None
+        };
+        let prev_fan_mode = self.baselines.last_fan_mode;
+        let prev_wmi_fan_fallback = (self.wmi_fan_fallback_active, self.wmi_fan_last_pct);
+
+        let mut ops: Vec<String> = Vec::new();
+        let step_result: Result<(), HardwareBackendError> = (|| match mode {
+            PowerMode::Eco | PowerMode::Quiet => {
+                if let Some(p) = self.write_legacy_turbo_flag(false)? {
+                    ops.push(format!("turbo_flag=0x{p:03X}"));
+                }
+                if let Some(p) = self.write_legacy_turbo_led(false)? {
+                    ops.push(format!("turbo_led=0x{p:05X}"));
+                }
+                if let Some(p) = self.write_legacy_gpu_oc(GpuOc::Normal, false)? {
+                    ops.push(format!("gpu_oc=0x{p:03X}"));
+                }
+                self.set_fan_mode(FanControlMode::Auto)?;
+                ops.push("fans=Auto".to_string());
+                if caps.misc_power_mode {
+                    if caps.advertised_native_modes.contains(&mode) {
+                        if let Some(p) =
+                            self.write_legacy_misc_mode_if_needed(mode.to_wmi_byte())?
+                        {
+                            ops.push(format!("misc_mode=0x{p:04X}"));
+                        }
+                    } else if let Ok(Some(p)) =
+                        self.write_legacy_misc_mode_if_needed(mode.to_wmi_byte())
+                    {
+                        ops.push(format!("misc_mode=0x{p:04X}"));
+                    } else if let Some(p) =
+                        self.write_legacy_misc_mode_if_needed(PowerMode::Balanced.to_wmi_byte())?
+                    {
+                        ops.push(format!("misc_mode=0x{p:04X}"));
+                    }
+                }
+                Ok(())
+            }
+            PowerMode::Balanced => {
+                if let Some(p) = self.write_legacy_turbo_flag(false)? {
+                    ops.push(format!("turbo_flag=0x{p:03X}"));
+                }
+                if let Some(p) = self.write_legacy_turbo_led(false)? {
+                    ops.push(format!("turbo_led=0x{p:05X}"));
+                }
+                if let Some(p) = self.write_legacy_gpu_oc(GpuOc::Normal, false)? {
+                    ops.push(format!("gpu_oc=0x{p:03X}"));
+                }
+                self.set_fan_mode(FanControlMode::Auto)?;
+                ops.push("fans=Auto".to_string());
+                if let Some(p) =
+                    self.write_legacy_misc_mode_if_needed(PowerMode::Balanced.to_wmi_byte())?
+                {
+                    ops.push(format!("misc_mode=0x{p:04X}"));
+                }
+                Ok(())
+            }
+            PowerMode::Performance => {
+                if let Some(p) = self.write_legacy_turbo_flag(false)? {
+                    ops.push(format!("turbo_flag=0x{p:03X}"));
+                }
+                if let Some(p) = self.write_legacy_turbo_led(false)? {
+                    ops.push(format!("turbo_led=0x{p:05X}"));
+                }
+                let target_misc = if caps
+                    .advertised_native_modes
+                    .contains(&PowerMode::Performance)
+                {
+                    PowerMode::Performance.to_wmi_byte()
+                } else {
+                    PowerMode::Balanced.to_wmi_byte()
+                };
+                if let Some(p) = self.write_legacy_misc_mode_if_needed(target_misc)? {
+                    ops.push(format!("misc_mode=0x{p:04X}"));
+                }
+                if let Some(p) = self.write_legacy_gpu_oc(GpuOc::Faster, false)? {
+                    ops.push(format!("gpu_oc=0x{p:03X}"));
+                }
+                if prev_turbo_flag == Some(true)
+                    || self.baselines.last_power_mode == Some(PowerMode::Turbo)
+                {
+                    self.set_fan_mode(FanControlMode::Auto)?;
+                    ops.push("fans=Auto(exited Turbo)".to_string());
+                } else {
+                    ops.push("fans=preserved".to_string());
+                }
+                Ok(())
+            }
+            PowerMode::Turbo => {
+                if prev_misc_mode == Some(PowerMode::Eco.to_wmi_byte())
+                    && let Some(p) =
+                        self.write_legacy_misc_mode_if_needed(PowerMode::Balanced.to_wmi_byte())?
+                {
+                    ops.push(format!("misc_mode=0x{p:04X}"));
+                }
+                if let Some(p) = self.write_legacy_turbo_flag(true)? {
+                    ops.push(format!("turbo_flag=0x{p:03X}"));
+                }
+                if let Some(p) = self.write_legacy_turbo_led(true)? {
+                    ops.push(format!("turbo_led=0x{p:05X}"));
+                }
+                self.set_fan_mode(FanControlMode::Max)?;
+                ops.push("fans=Max".to_string());
+                if let Some(p) = self.write_legacy_gpu_oc(GpuOc::Turbo, true)? {
+                    ops.push(format!("gpu_oc=0x{p:03X}"));
+                }
+                Ok(())
+            }
+        })();
+
+        if let Err(err) = step_result {
+            self.rollback_legacy_power_mode(
+                prev_turbo_flag,
+                prev_turbo_led,
+                prev_gpu_oc,
+                prev_misc_mode,
+                prev_fan_mode,
+                prev_wmi_fan_fallback,
+            );
+            self.last_legacy_mode_trace = Some(format!(
+                "target={mode:?} ops=[{}] failed_rolled_back={err}",
+                ops.join(", ")
+            ));
+            return Err(err);
+        }
+
+        self.software_native_auto_applied = false;
+        self.software_last_applied_percent = None;
+        self.software_last_applied_rpm = None;
+        self.software_last_native_recheck_ms = 0;
+        if let Some(wmi) = self.subsystems.direct_ec_wmi_adapter.as_mut() {
+            wmi.invalidate_fan_targets();
+        }
+        let actual =
+            if mode == PowerMode::Eco && !caps.advertised_native_modes.contains(&PowerMode::Eco) {
+                match self.read_legacy_power_mode()? {
+                    PowerMode::Balanced => PowerMode::Eco,
+                    other => other,
+                }
+            } else {
+                self.read_legacy_power_mode()?
+            };
+        self.baselines.last_power_mode = Some(actual);
+        self.software_power_mode_stale = false;
+        self.last_legacy_mode_trace = Some(format!(
+            "target={mode:?} actual={actual:?} ops=[{}]",
+            ops.join(", ")
+        ));
+        Ok(actual)
     }
 
     fn query_supported_modes(&mut self) -> Vec<PowerMode> {
@@ -2468,14 +2915,15 @@ impl ProductionHardwareBackend {
         .map(map_driver_inlet_to_core_inlet);
         driver_permit.complete_ok(self.monotonic_ms());
         let inlet = inlet?;
-        if !inlet.supported
-            || !inlet.source_mirror_matches
-            || inlet.inlet == CoreInletKind::Unknown
+        if !inlet.supported || !inlet.source_mirror_matches || inlet.inlet == CoreInletKind::Unknown
         {
             return None;
         }
         let is_usb_c = inlet.inlet == CoreInletKind::UsbCPd;
-        Some((is_usb_c, is_usb_c.then_some(inlet.negotiated_watts).flatten()))
+        Some((
+            is_usb_c,
+            is_usb_c.then_some(inlet.negotiated_watts).flatten(),
+        ))
     }
 
     /// Reads the raw `0x06` Boot Animation & Startup Sound state byte (`0x00..=0x03`).
@@ -2808,6 +3256,7 @@ impl ProductionHardwareBackend {
         }
         let mut mask: u32 = 0;
         let mut any_response = false;
+        let mut any_status_zero = false;
         for slot in 0..wmi_fallback::FAN_SLOTS {
             match exec_wmi_raw(
                 &mut self.subsystems,
@@ -2822,6 +3271,9 @@ impl ProductionHardwareBackend {
             ) {
                 Ok(raw) => {
                     any_response = true;
+                    if (raw & 0xFF) == 0 {
+                        any_status_zero = true;
+                    }
                     if wmi_fallback::decode_fan_mode(slot, raw).is_some() {
                         mask |= 1u32 << slot;
                     }
@@ -2838,6 +3290,22 @@ impl ProductionHardwareBackend {
                 "GetGamingFanBehavior probing failed across all fan slots.".to_string(),
             ));
         }
+        if !wmi_fallback::has_controllable_slots(mask) {
+            let telemetry_has_fans = self
+                .baselines
+                .last_valid_fans
+                .as_ref()
+                .is_some_and(|f| f.cpu_rpm.value.is_some() || f.gpu_rpm.value.is_some())
+                || self
+                    .read_wmi_sysinfo_sensor(wmi_defs::SENSOR_CPU_FAN_RPM)
+                    .is_some_and(|v| v >= 0)
+                || self
+                    .read_wmi_sysinfo_sensor(wmi_defs::SENSOR_GPU_FAN_RPM)
+                    .is_some_and(|v| v >= 0);
+            if any_status_zero || telemetry_has_fans {
+                mask = wmi_fallback::DEFAULT_TWO_FAN_MASK;
+            }
+        }
         self.wmi_fan_present_mask = Some(mask);
         if !wmi_fallback::has_controllable_slots(mask) {
             return Err(HardwareBackendError::Unsupported(
@@ -2845,6 +3313,9 @@ impl ProductionHardwareBackend {
                     .to_string(),
             ));
         }
+        self.last_wmi_fan_fallback_trace = Some(format!(
+            "probed mask=0x{mask:04X} (any_status_zero={any_status_zero})"
+        ));
         Ok(mask)
     }
 
@@ -2853,20 +3324,19 @@ impl ProductionHardwareBackend {
         mask: u32,
         cpu: u8,
         gpu: u8,
-    ) -> Result<(), HardwareBackendError> {
+    ) -> Result<Vec<String>, HardwareBackendError> {
+        let mut sent = Vec::new();
         for slot in wmi_fallback::present_slots_for_group(WmiFanGroup::Cpu, mask) {
-            self.exec_gaming_wmi(
-                wmi_defs::METHOD_SET_FAN_SPEED,
-                wmi_fallback::speed_direct_input(slot, cpu),
-            )?;
+            let payload = wmi_fallback::speed_direct_input(slot, cpu);
+            sent.push(format!("0x{payload:04X}"));
+            self.exec_gaming_wmi(wmi_defs::METHOD_SET_FAN_SPEED, payload)?;
         }
         for slot in wmi_fallback::present_slots_for_group(WmiFanGroup::Gpu, mask) {
-            self.exec_gaming_wmi(
-                wmi_defs::METHOD_SET_FAN_SPEED,
-                wmi_fallback::speed_direct_input(slot, gpu),
-            )?;
+            let payload = wmi_fallback::speed_direct_input(slot, gpu);
+            sent.push(format!("0x{payload:04X}"));
+            self.exec_gaming_wmi(wmi_defs::METHOD_SET_FAN_SPEED, payload)?;
         }
-        Ok(())
+        Ok(sent)
     }
 
     fn set_wmi_fan_boost_fallback(
@@ -2878,39 +3348,54 @@ impl ProductionHardwareBackend {
         let prev_pct = self.wmi_fan_last_pct;
         let was_active = self.wmi_fan_fallback_active;
         let custom_payload = wmi_fallback::uniform_behavior_input(WmiFanMode::Custom, mask);
-        self.exec_gaming_wmi(wmi_defs::METHOD_SET_FAN_BEHAVIOR, custom_payload)?;
-
-        if let Err(err) = self.send_wmi_fan_fallback_speeds(mask, cpu, gpu) {
-            if was_active
-                && let Some([prev_cpu, prev_gpu]) = prev_pct
-                && self
-                    .send_wmi_fan_fallback_speeds(mask, prev_cpu, prev_gpu)
-                    .is_ok()
-            {
-                self.wmi_fan_fallback_active = true;
-                self.wmi_fan_last_pct = Some([prev_cpu, prev_gpu]);
-                self.baselines.last_fan_mode = Some(FanControlMode::Custom);
-                return Err(HardwareBackendError::Failed(format!(
-                    "WMI fan speed write failed; rolled back to previous duty ({prev_cpu}%, {prev_gpu}%): {err}"
-                )));
-            }
-            self.wmi_fan_fallback_active = true;
-            let restored = self.restore_auto_fan_behavior();
-            if restored {
-                return Err(HardwareBackendError::Failed(format!(
-                    "WMI fan speed write failed; restored OEM Auto fan mode: {err}"
-                )));
-            }
-            self.baselines.last_fan_mode = Some(FanControlMode::Custom);
-            return Err(HardwareBackendError::PartialFailure(format!(
-                "WMI fan speed write failed and OEM Auto restore could not be confirmed: {err}"
-            )));
+        if let Err(err) = self.exec_gaming_wmi(wmi_defs::METHOD_SET_FAN_BEHAVIOR, custom_payload) {
+            self.last_wmi_fan_fallback_trace = Some(format!(
+                "mask=0x{mask:04X} SetGamingFanBehavior(0x{custom_payload:08X}) failed: {err}"
+            ));
+            return Err(err);
         }
 
-        self.wmi_fan_fallback_active = true;
-        self.wmi_fan_last_pct = Some([cpu, gpu]);
-        self.baselines.last_fan_mode = Some(FanControlMode::Custom);
-        Ok((cpu, gpu))
+        match self.send_wmi_fan_fallback_speeds(mask, cpu, gpu) {
+            Ok(sent) => {
+                self.last_wmi_fan_fallback_trace = Some(format!(
+                    "mask=0x{mask:04X} SetGamingFanBehavior(0x{custom_payload:08X}) SetGamingFanSpeed([{}]) -> ({cpu}%, {gpu}%)",
+                    sent.join(", ")
+                ));
+                self.wmi_fan_fallback_active = true;
+                self.wmi_fan_last_pct = Some([cpu, gpu]);
+                self.baselines.last_fan_mode = Some(FanControlMode::Custom);
+                Ok((cpu, gpu))
+            }
+            Err(err) => {
+                self.last_wmi_fan_fallback_trace = Some(format!(
+                    "mask=0x{mask:04X} SetGamingFanBehavior(0x{custom_payload:08X}) SetGamingFanSpeed(cpu={cpu}%, gpu={gpu}%) failed: {err}"
+                ));
+                if was_active
+                    && let Some([prev_cpu, prev_gpu]) = prev_pct
+                    && self
+                        .send_wmi_fan_fallback_speeds(mask, prev_cpu, prev_gpu)
+                        .is_ok()
+                {
+                    self.wmi_fan_fallback_active = true;
+                    self.wmi_fan_last_pct = Some([prev_cpu, prev_gpu]);
+                    self.baselines.last_fan_mode = Some(FanControlMode::Custom);
+                    return Err(HardwareBackendError::Failed(format!(
+                        "WMI fan speed write failed; rolled back to previous duty ({prev_cpu}%, {prev_gpu}%): {err}"
+                    )));
+                }
+                self.wmi_fan_fallback_active = true;
+                let restored = self.restore_auto_fan_behavior();
+                if restored {
+                    return Err(HardwareBackendError::Failed(format!(
+                        "WMI fan speed write failed; restored OEM Auto fan mode: {err}"
+                    )));
+                }
+                self.baselines.last_fan_mode = Some(FanControlMode::Custom);
+                Err(HardwareBackendError::PartialFailure(format!(
+                    "WMI fan speed write failed and OEM Auto restore could not be confirmed: {err}"
+                )))
+            }
+        }
     }
 
     fn restore_auto_fan_behavior(&mut self) -> bool {
@@ -4031,13 +4516,13 @@ impl ProductionHardwareBackend {
                     GpuSwitchOutcome::Failed(message) => {
                         CommandResult::failed(request_id, generation, message)
                     }
-                    GpuSwitchOutcome::ConfirmationRequired | GpuSwitchOutcome::RebootRequired | GpuSwitchOutcome::Cancelled => {
-                        CommandResult::failed(
-                            request_id,
-                            generation,
-                            "iGPU Only switch did not complete.",
-                        )
-                    }
+                    GpuSwitchOutcome::ConfirmationRequired
+                    | GpuSwitchOutcome::RebootRequired
+                    | GpuSwitchOutcome::Cancelled => CommandResult::failed(
+                        request_id,
+                        generation,
+                        "iGPU Only switch did not complete.",
+                    ),
                 }
             }
             GpuModeTile::DgpuOnly => {
@@ -5173,6 +5658,7 @@ impl ProductionHardwareBackend {
         {
             self.baselines.cached_supported_modes = None;
             self.baselines.cached_supported_modes_is_fallback = false;
+            self.legacy_mode_caps = LegacyModeCaps::default();
         }
         self.subsystems.power_gate.invalidate_cache();
         if let Some(mgr) = self.subsystems.display_manager.as_mut() {
@@ -5259,9 +5745,7 @@ impl ProductionHardwareBackend {
             && let Ok(wmi_permit) = self.wmi_lane.acquire(self.config.clock.as_ref())
         {
             let (reading, _) = battery.reconcile_live_firmware_state(true);
-            if reading.state
-                == crate::battery::BatteryHealthControlState::TemporarilyInaccessible
-            {
+            if reading.state == crate::battery::BatteryHealthControlState::TemporarilyInaccessible {
                 wmi_permit.complete_err(self.monotonic_ms());
             } else {
                 wmi_permit.complete_ok(self.monotonic_ms());
@@ -5442,10 +5926,8 @@ impl ProductionHardwareBackend {
                     .map(|off| decoded.tj_max_celsius - off)
             })
             .unwrap_or(effective_celsius);
-        let can_write = known_decoded.is_some()
-            && write_masks == Some(read_masks)
-            && programmable
-            && !locked;
+        let can_write =
+            known_decoded.is_some() && write_masks == Some(read_masks) && programmable && !locked;
         Some((
             CpuProchotStatusSnapshot {
                 tj_max_celsius: decoded.tj_max_celsius,
@@ -5537,7 +6019,10 @@ impl ProductionHardwareBackend {
                     self.baselines.cached_gpu_cap_state = Some(state);
                     // Capture vBIOS and default power baseline once while the GPU is already awake (zero extra wake).
                     if self.baselines.cached_vbios_version.is_none()
-                        || self.baselines.cached_gpu_default_power_limit_watts.is_none()
+                        || self
+                            .baselines
+                            .cached_gpu_default_power_limit_watts
+                            .is_none()
                     {
                         if allow_wake {
                             self.subsystems.power_gate.invalidate_cache();
@@ -5551,7 +6036,10 @@ impl ProductionHardwareBackend {
                             {
                                 self.baselines.cached_vbios_version = Some(vbios);
                             }
-                            if self.baselines.cached_gpu_default_power_limit_watts.is_none()
+                            if self
+                                .baselines
+                                .cached_gpu_default_power_limit_watts
+                                .is_none()
                                 && let Some(default_w) = lease.get_default_power_limit_watts(0)
                             {
                                 self.baselines.cached_gpu_default_power_limit_watts =
@@ -5580,7 +6068,10 @@ impl ProductionHardwareBackend {
             {
                 self.baselines.cached_vbios_version = Some(vbios);
             }
-            if self.baselines.cached_gpu_default_power_limit_watts.is_none()
+            if self
+                .baselines
+                .cached_gpu_default_power_limit_watts
+                .is_none()
                 && let Some(default_w) = lease.get_default_power_limit_watts(0)
             {
                 self.baselines.cached_gpu_default_power_limit_watts = Some(default_w);
@@ -5909,17 +6400,18 @@ impl ProductionHardwareBackend {
                 wmi_defs::CLASS_GAMING_FUNCTION,
                 &mut probe_failures,
             );
-            let b = if self.wmi_lane.stalled.get().is_some() || ACER_WMI_GATE.stalled.get().is_some() {
-                None
-            } else {
-                probe_wmi_class_exists(
-                    &mut self.subsystems,
-                    &self.wmi_lane,
-                    self.config.clock.as_ref(),
-                    wmi_defs::CLASS_BATTERY_CONTROL,
-                    &mut probe_failures,
-                )
-            };
+            let b =
+                if self.wmi_lane.stalled.get().is_some() || ACER_WMI_GATE.stalled.get().is_some() {
+                    None
+                } else {
+                    probe_wmi_class_exists(
+                        &mut self.subsystems,
+                        &self.wmi_lane,
+                        self.config.clock.as_ref(),
+                        wmi_defs::CLASS_BATTERY_CONTROL,
+                        &mut probe_failures,
+                    )
+                };
             (g, b)
         } else {
             (None, None)
@@ -6677,6 +7169,9 @@ impl HardwareBackend for ProductionHardwareBackend {
     }
 
     fn read_power_mode(&mut self) -> Result<PowerMode, HardwareBackendError> {
+        if self.legacy_mode_caps.enabled {
+            return self.read_legacy_power_mode();
+        }
         let raw = self.read_power_mode_byte()?;
         PowerMode::from_wmi_byte(raw).ok_or_else(|| {
             HardwareBackendError::Failed(format!("Unrecognized WMI power mode byte 0x{raw:02X}."))
@@ -6684,7 +7179,7 @@ impl HardwareBackend for ProductionHardwareBackend {
     }
 
     fn write_power_mode(&mut self, mode: PowerMode) -> Result<PowerMode, HardwareBackendError> {
-        let supported = self.try_query_supported_modes_slice()?;
+        let supported = self.try_query_supported_modes_slice()?.to_vec();
         if supported.is_empty() {
             return Err(HardwareBackendError::Unsupported(
                 "No supported firmware performance modes.".to_string(),
@@ -6699,6 +7194,22 @@ impl HardwareBackend for ProductionHardwareBackend {
             return Err(HardwareBackendError::TemporarilyUnavailable(format!(
                 "Power mode {mode:?} requires AC power."
             )));
+        }
+
+        if self.legacy_mode_caps.enabled {
+            if let Ok(current) = self.read_power_mode()
+                && current == mode
+                && self.baselines.last_power_mode == Some(mode)
+                && (mode != PowerMode::Turbo
+                    || self.baselines.last_fan_mode == Some(FanControlMode::Max))
+            {
+                self.baselines.last_power_mode = Some(current);
+                self.last_legacy_mode_trace = Some(format!(
+                    "target={mode:?} already_active=true (skipped redundant write)"
+                ));
+                return Ok(current);
+            }
+            return self.apply_legacy_power_mode(mode);
         }
 
         // Skip redundant write when live firmware already reports `mode`.
@@ -6724,8 +7235,7 @@ impl HardwareBackend for ProductionHardwareBackend {
             self.software_last_native_recheck_ms = 0;
             self.software_native_auto_applied = false;
         }
-        if matches!(mode, FanControlMode::Auto | FanControlMode::Max)
-            && self.has_owned_fan_table()
+        if matches!(mode, FanControlMode::Auto | FanControlMode::Max) && self.has_owned_fan_table()
         {
             let active = self.current_power_mode_byte();
             let variant_bit = self.config.fan_variant_bit;
@@ -6757,8 +7267,20 @@ impl HardwareBackend for ProductionHardwareBackend {
                 }
             }
         }
+        if self.legacy_mode_caps.enabled
+            && self.wmi_fan_present_mask.is_none()
+            && self.is_wmi_fan_fallback_eligible()
+        {
+            let _ = self.ensure_wmi_fan_fallback_mask();
+        }
         let payload = self.wmi_fan_behavior_payload(mode);
         let wmi_res = self.exec_gaming_wmi(wmi_defs::METHOD_SET_FAN_BEHAVIOR, payload);
+        if self.wmi_fan_fallback_active || self.is_wmi_fan_fallback_eligible() {
+            self.last_wmi_fan_fallback_trace = Some(match &wmi_res {
+                Ok(_) => format!("SetGamingFanBehavior(0x{payload:08X}) mode={mode:?} -> ok"),
+                Err(e) => format!("SetGamingFanBehavior(0x{payload:08X}) mode={mode:?} -> err={e}"),
+            });
+        }
         match (table_restore_err, wmi_res) {
             (Some(err), Ok(_)) => {
                 self.baselines.last_fan_mode = Some(mode);
@@ -7027,8 +7549,7 @@ impl HardwareBackend for ProductionHardwareBackend {
                 inner: wmi_adapter.as_mut(),
                 entered_custom: false,
             };
-            let ok =
-                direct_ec.set_fan_speeds(&mut slot, &mut tracked, clamped_cpu, clamped_gpu);
+            let ok = direct_ec.set_fan_speeds(&mut slot, &mut tracked, clamped_cpu, clamped_gpu);
             (ok, tracked.entered_custom)
         };
         let write_count = slot.writes;
@@ -7461,8 +7982,10 @@ impl HardwareBackend for ProductionHardwareBackend {
                 if need_cpu_thermal {
                     cpu.tj_max_celsius =
                         stale_or_unavailable(Some(prev_cpu.tj_max_celsius), now_ns);
-                    cpu.effective_thermal_limit_celsius =
-                        stale_or_unavailable(Some(prev_cpu.effective_thermal_limit_celsius), now_ns);
+                    cpu.effective_thermal_limit_celsius = stale_or_unavailable(
+                        Some(prev_cpu.effective_thermal_limit_celsius),
+                        now_ns,
+                    );
                     cpu.throttle_reasons =
                         stale_or_unavailable(Some(prev_cpu.throttle_reasons), now_ns);
                 }
@@ -7488,8 +8011,7 @@ impl HardwareBackend for ProductionHardwareBackend {
                     fans.gpu_rpm = stale_or_unavailable(Some(prev_fans.gpu_rpm), now_ns);
                 }
                 if need_cpu_rpm || need_gpu_rpm {
-                    fans.native_stage =
-                        stale_or_unavailable(Some(prev_fans.native_stage), now_ns);
+                    fans.native_stage = stale_or_unavailable(Some(prev_fans.native_stage), now_ns);
                 }
             }
         }
@@ -7900,19 +8422,18 @@ impl ProductionHardwareBackend {
             apply_nvml_gpu_sample(&mut out, &sample, now_ns);
         }
 
-        let (want_hotspot, want_memory) =
-            if demand.contains(TelemetryDemand::METRICS_WINDOW) {
-                (true, true)
-            } else if self.demand_tracker.has_overlay_selection() {
-                (
-                    metrics.contains(TelemetryMetrics::GPU_HOTSPOT),
-                    metrics.contains(TelemetryMetrics::GPU_MEMORY_TEMPERATURE),
-                )
-            } else if demand.contains(TelemetryDemand::OVERLAY) {
-                (true, true)
-            } else {
-                (false, false)
-            };
+        let (want_hotspot, want_memory) = if demand.contains(TelemetryDemand::METRICS_WINDOW) {
+            (true, true)
+        } else if self.demand_tracker.has_overlay_selection() {
+            (
+                metrics.contains(TelemetryMetrics::GPU_HOTSPOT),
+                metrics.contains(TelemetryMetrics::GPU_MEMORY_TEMPERATURE),
+            )
+        } else if demand.contains(TelemetryDemand::OVERLAY) {
+            (true, true)
+        } else {
+            (false, false)
+        };
         if (want_hotspot || want_memory)
             && let Some(nvapi) = &self.subsystems.nvapi_thermal
         {
@@ -7931,8 +8452,7 @@ impl ProductionHardwareBackend {
         };
         if want_voltage
             && let Some(nvapi) = &self.subsystems.nvapi_thermal
-            && let Some(volts) =
-                nvapi.read_voltage_gated(&self.subsystems.power_gate, false, None)
+            && let Some(volts) = nvapi.read_voltage_gated(&self.subsystems.power_gate, false, None)
         {
             out.voltage = TelemetrySample::fresh(volts, now_ns);
         }
@@ -9291,9 +9811,7 @@ impl HardwareRuntime {
     /// Returns the CPU hardware identity key used to guard persisted PROCHOT baselines.
     #[must_use]
     pub fn cpu_thermal_limit_hardware_key(&self) -> Option<String> {
-        self.coordinator
-            .backend()
-            .cpu_thermal_limit_hardware_key()
+        self.coordinator.backend().cpu_thermal_limit_hardware_key()
     }
 
     /// Stores a persisted factory TCC offset baseline (with hardware identity and TjMax)
@@ -9325,7 +9843,12 @@ impl HardwareRuntime {
             .baselines
             .cpu_prochot_msr_1a2
             .is_some()
-            || self.coordinator.backend().baselines.cpu_prochot_owner.is_some()
+            || self
+                .coordinator
+                .backend()
+                .baselines
+                .cpu_prochot_owner
+                .is_some()
     }
 
     /// Bounded post-mode-switch settle: waits until the EC reports `target` and
@@ -9487,14 +10010,10 @@ impl HardwareRuntime {
             self.coordinator.backend_mut().baselines.cpu_prochot_owner = None;
             return CommandResult::no_op(request_id, generation, None);
         }
-        let res = self.coordinator.backend_mut().set_cpu_thermal_limit_inner(
-            request_id,
-            generation,
-            false,
-            None,
-            None,
-            false,
-        );
+        let res = self
+            .coordinator
+            .backend_mut()
+            .set_cpu_thermal_limit_inner(request_id, generation, false, None, None, false);
         if matches!(res.outcome, CommandOutcome::Applied | CommandOutcome::NoOp) {
             let b = self.coordinator.backend_mut();
             b.baselines.cpu_prochot_msr_1a2 = None;
@@ -9568,6 +10087,24 @@ impl HardwareRuntime {
             )
     }
 
+    /// Returns `true` when the legacy misc-1/LED/GPU-OC mode fallback is active.
+    #[must_use]
+    pub fn is_legacy_mode_fallback_active(&self) -> bool {
+        self.coordinator.backend().is_legacy_mode_fallback_active()
+    }
+
+    /// Returns the most recent WMI fan fallback trace string for diagnostics logging.
+    #[must_use]
+    pub fn last_wmi_fan_fallback_trace(&self) -> Option<&str> {
+        self.coordinator.backend().last_wmi_fan_fallback_trace()
+    }
+
+    /// Returns the most recent legacy mode switch trace string for diagnostics logging.
+    #[must_use]
+    pub fn last_legacy_mode_trace(&self) -> Option<&str> {
+        self.coordinator.backend().last_legacy_mode_trace()
+    }
+
     /// Returns `true` when the resolved hardware family supports full curve/table fan control.
     #[must_use]
     pub fn has_complete_custom_fan_authority(&self) -> bool {
@@ -9602,9 +10139,11 @@ impl HardwareRuntime {
         mchbar_base: Option<u64>,
         fan_variant_bit: Option<i32>,
     ) {
-        self.coordinator
-            .backend_mut()
-            .seed_discovery_cache(eram_base, mchbar_base, fan_variant_bit);
+        self.coordinator.backend_mut().seed_discovery_cache(
+            eram_base,
+            mchbar_base,
+            fan_variant_bit,
+        );
     }
 
     /// Returns verified discovery addresses `(eram_base, mchbar_base, fan_variant_bit)`.
@@ -10336,10 +10875,13 @@ mod wmi_worker_tests {
         // NativeWmiGate serializes brief healthy overlaps instead of failing immediately,
         // and immediately releases waiters when a call marks the gate stalled.
         let gate = Arc::new(NativeWmiGate::new());
-        let g1 = gate.acquire("ExecQuery", "busy", Duration::from_secs(1)).unwrap();
+        let g1 = gate
+            .acquire("ExecQuery", "busy", Duration::from_secs(1))
+            .unwrap();
         let g_bg = Arc::clone(&gate);
         let waiter = std::thread::spawn(move || {
-            g_bg.acquire("ExecQuery", "busy", Duration::from_secs(1)).is_ok()
+            g_bg.acquire("ExecQuery", "busy", Duration::from_secs(1))
+                .is_ok()
         });
         std::thread::sleep(Duration::from_millis(25));
         drop(g1);
@@ -10884,7 +11426,8 @@ mod wmi_fan_fallback_runtime_tests {
                     } else {
                         1u64
                     };
-                    out.properties.insert("gmOutput".into(), WmiValue::U64(reply));
+                    out.properties
+                        .insert("gmOutput".into(), WmiValue::U64(reply));
                     Ok(out)
                 }
                 "SetGamingFanBehavior" => {
@@ -11044,5 +11587,217 @@ mod wmi_fan_fallback_runtime_tests {
         assert!(backend.set_fan_boost(50, 50).is_err());
         assert!(!backend.wmi_fan_fallback_active);
         assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn legacy_status_zero_mode_zero_fan_behavior_falls_back_to_two_fan_mask() {
+        let (session, calls) = ScriptedFanWmiSession::new(0);
+        let mut backend = make_backend("Predator PH315-52", Box::new(session));
+        assert!(backend.fan_profile().is_none());
+
+        assert_eq!(backend.set_fan_boost(45, 75).unwrap(), (45, 75));
+        assert_eq!(
+            backend.wmi_fan_present_mask,
+            Some(wmi_fallback::DEFAULT_TWO_FAN_MASK)
+        );
+        assert!(backend.wmi_fan_fallback_active);
+        let non_probe: Vec<_> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m != "GetGamingFanBehavior")
+            .cloned()
+            .collect();
+        assert_eq!(
+            non_probe,
+            vec![
+                ("SetGamingFanBehavior".into(), 0x00C3_0009),
+                ("SetGamingFanSpeed".into(), 0x2D01),
+                ("SetGamingFanSpeed".into(), 0x4B04),
+            ]
+        );
+    }
+
+    struct ScriptedLegacyModeWmi {
+        misc_0a_supported: bool,
+        turbo_flag: bool,
+        turbo_led: bool,
+        gpu_oc: u8,
+        misc_mode: u8,
+        fan_behavior: u64,
+        fail_on_method: Option<(&'static str, u64)>,
+        calls: Arc<Mutex<Vec<(String, u64)>>>,
+    }
+
+    impl ScriptedLegacyModeWmi {
+        fn new() -> (Self, Arc<Mutex<Vec<(String, u64)>>>) {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            (
+                Self {
+                    misc_0a_supported: false,
+                    turbo_flag: false,
+                    turbo_led: false,
+                    gpu_oc: 0x20, // firmware high nibble 0x2 + Normal 0
+                    misc_mode: PowerMode::Balanced.to_wmi_byte(),
+                    fan_behavior: 0x0041_0009,
+                    fail_on_method: None,
+                    calls: Arc::clone(&calls),
+                },
+                calls,
+            )
+        }
+    }
+
+    impl WmiSession for ScriptedLegacyModeWmi {
+        fn namespace(&self) -> &str {
+            wmi_defs::NAMESPACE
+        }
+
+        fn get_object(&mut self, _: &str) -> Result<WmiObject, WmiError> {
+            Ok(WmiObject::default())
+        }
+
+        fn exec_query(&mut self, _: &str) -> Result<Vec<WmiObject>, WmiError> {
+            Ok(Vec::new())
+        }
+
+        fn exec_method(
+            &mut self,
+            _object_path: &str,
+            method_name: &str,
+            inputs: &[(&str, WmiValue)],
+        ) -> Result<WmiObject, WmiError> {
+            let arg = inputs
+                .iter()
+                .find(|(k, _)| *k == "gmInput")
+                .and_then(|(_, v)| v.as_u64())
+                .unwrap_or(0);
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method_name.to_string(), arg));
+
+            if self.fail_on_method == Some((method_name, arg)) {
+                return Err(WmiError::Operation {
+                    operation: "ExecMethod",
+                    message: format!("simulated failure on {method_name}(0x{arg:X})"),
+                });
+            }
+
+            let mut out = WmiObject {
+                path: None,
+                properties: BTreeMap::new(),
+            };
+            let reply = match method_name {
+                "GetGamingMiscSetting" => match arg {
+                    0x000A if !self.misc_0a_supported => 1,
+                    0x000A => 0x42 << 8, // Eco + Balanced only (no native Turbo)
+                    0x0001 => u64::from(self.turbo_flag) << 8,
+                    0x0005 => u64::from(self.gpu_oc) << 8,
+                    0x000B => u64::from(self.misc_mode) << 8,
+                    _ => 1,
+                },
+                "SetGamingMiscSetting" => {
+                    let idx = arg & 0xFF;
+                    let val = ((arg >> 8) & 0xFF) as u8;
+                    match idx {
+                        0x01 => self.turbo_flag = val != 0,
+                        0x05 => self.gpu_oc = 0x20 | (val & 0x0F),
+                        0x0B => self.misc_mode = val,
+                        _ => return Err(WmiError::NotFound(method_name.to_string())),
+                    }
+                    0
+                }
+                "GetGamingLED" if arg == 0x0001 => u64::from(self.turbo_led) << 8,
+                "SetGamingLED" => {
+                    self.turbo_led = (arg & 0x10000) != 0;
+                    0
+                }
+                "GetGamingFanBehavior" => 0, // status 0, mode bits 0
+                "SetGamingFanBehavior" => {
+                    self.fan_behavior = arg;
+                    0
+                }
+                _ => return Err(WmiError::NotFound(method_name.to_string())),
+            };
+            out.properties
+                .insert("gmOutput".into(), WmiValue::U64(reply));
+            Ok(out)
+        }
+    }
+
+    #[test]
+    fn legacy_mode_fallback_reads_and_writes_modes_turbo_and_gpu_oc_without_redundant_rewrites() {
+        let (session, calls) = ScriptedLegacyModeWmi::new();
+        let mut backend = make_backend("Predator PH315-52", Box::new(session));
+
+        let supported = backend.probe_supported_power_modes();
+        assert_eq!(
+            supported,
+            vec![
+                PowerMode::Eco,
+                PowerMode::Balanced,
+                PowerMode::Performance,
+                PowerMode::Turbo,
+            ]
+        );
+        assert!(backend.is_legacy_mode_fallback_active());
+        assert_eq!(backend.read_power_mode().unwrap(), PowerMode::Balanced);
+
+        // Balanced -> Performance (Extreme): writes 0x105 only, never writes 0x001 (already off) or 0x205.
+        calls.lock().unwrap().clear();
+        assert_eq!(
+            backend.write_power_mode(PowerMode::Performance).unwrap(),
+            PowerMode::Performance
+        );
+        assert_eq!(backend.read_power_mode().unwrap(), PowerMode::Performance);
+        {
+            let recorded = calls.lock().unwrap();
+            assert!(recorded.contains(&("SetGamingMiscSetting".into(), 0x0105)));
+            assert!(!recorded.contains(&("SetGamingMiscSetting".into(), 0x0001)));
+            assert!(!recorded.contains(&("SetGamingLED".into(), 0x00001)));
+            assert!(!recorded.contains(&("SetGamingMiscSetting".into(), 0x0205)));
+        }
+
+        // Performance -> Turbo: writes 0x101, 0x10001, Max fans (0x00820009), and 0x205.
+        calls.lock().unwrap().clear();
+        assert_eq!(
+            backend.write_power_mode(PowerMode::Turbo).unwrap(),
+            PowerMode::Turbo
+        );
+        assert_eq!(backend.read_power_mode().unwrap(), PowerMode::Turbo);
+        {
+            let recorded = calls.lock().unwrap();
+            assert!(recorded.contains(&("SetGamingMiscSetting".into(), 0x0101)));
+            assert!(recorded.contains(&("SetGamingLED".into(), 0x10001)));
+            assert!(recorded.contains(&("SetGamingFanBehavior".into(), 0x0082_0009)));
+            assert!(recorded.contains(&("SetGamingMiscSetting".into(), 0x0205)));
+        }
+
+        // Turbo -> Balanced: clears Turbo 0x001, LED 0x00001, GPU OC 0x005, Auto fans (0x00410009).
+        calls.lock().unwrap().clear();
+        assert_eq!(
+            backend.write_power_mode(PowerMode::Balanced).unwrap(),
+            PowerMode::Balanced
+        );
+        assert_eq!(backend.read_power_mode().unwrap(), PowerMode::Balanced);
+        {
+            let recorded = calls.lock().unwrap();
+            assert!(recorded.contains(&("SetGamingMiscSetting".into(), 0x0001)));
+            assert!(recorded.contains(&("SetGamingLED".into(), 0x00001)));
+            assert!(recorded.contains(&("SetGamingMiscSetting".into(), 0x0005)));
+            assert!(recorded.contains(&("SetGamingFanBehavior".into(), 0x0041_0009)));
+        }
+
+        // Failure on GPU OC 0x205 during Turbo rolls back Turbo flag, LED, and Auto fans.
+        let (mut fail_session, _) = ScriptedLegacyModeWmi::new();
+        fail_session.fail_on_method = Some(("SetGamingMiscSetting", 0x0205));
+        let mut fail_backend = make_backend("Predator PH315-52", Box::new(fail_session));
+        assert!(fail_backend.write_power_mode(PowerMode::Turbo).is_err());
+        assert_eq!(fail_backend.read_power_mode().unwrap(), PowerMode::Balanced);
+        assert_eq!(
+            fail_backend.baselines.last_fan_mode,
+            Some(FanControlMode::Auto)
+        );
     }
 }

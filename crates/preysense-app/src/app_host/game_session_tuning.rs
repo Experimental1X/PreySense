@@ -369,10 +369,7 @@ impl AppRuntimeCore {
         let firmware_reloaded_limits =
             (mode_changed || mode_swapped) && transition != Transition::Restore;
         let mut cpu_ok = true;
-        if !dropped.is_empty()
-            && firmware_reloaded_limits
-            && !self.simulate_mode
-        {
+        if !dropped.is_empty() && firmware_reloaded_limits && !self.simulate_mode {
             // Firmware just loaded the destination mode's factory limits; do not
             // overwrite them with the pre-game baseline captured for another mode.
             if dropped.pl1 {
@@ -441,7 +438,10 @@ impl AppRuntimeCore {
             } else {
                 None
             };
-            cpu_ok = matches!(outcome, Some(CommandOutcome::Applied | CommandOutcome::NoOp));
+            cpu_ok = matches!(
+                outcome,
+                Some(CommandOutcome::Applied | CommandOutcome::NoOp)
+            );
             // Schedule a non-blocking, cancellable post-apply check after a mode switch
             // to catch late DTT init races without sleeping on the UI or worker thread.
             if cpu_ok
@@ -720,8 +720,10 @@ impl AppRuntimeCore {
             }
             _ => {
                 self.disarm_software_fan_loop();
-                let is_curve_method =
-                    matches!(method, FanControlMethod::Software | FanControlMethod::NativeEc);
+                let is_curve_method = matches!(
+                    method,
+                    FanControlMethod::Software | FanControlMethod::NativeEc
+                );
                 let has_curve_authority = match &self.backend {
                     HardwareBackendSlot::Production { runtime, .. } => {
                         runtime.has_complete_custom_fan_authority()
@@ -737,8 +739,15 @@ impl AppRuntimeCore {
                     ));
                     return FanApply::Rejected;
                 }
+                let (cpu_boost, gpu_boost) = match (cpu_boost, gpu_boost) {
+                    (Some(c), Some(g)) => (Some(c), Some(g)),
+                    (Some(c), None) if !has_curve_authority => (Some(c), Some(0)),
+                    (None, Some(g)) if !has_curve_authority => (Some(0), Some(g)),
+                    _ => (None, None),
+                };
                 let (Some(cpu_boost), Some(gpu_boost)) = (cpu_boost, gpu_boost) else {
                     if is_curve_method
+                        && has_curve_authority
                         && matches!(self.backend, HardwareBackendSlot::Production { .. })
                     {
                         self.log.logger().warn(&format!(
@@ -760,6 +769,10 @@ impl AppRuntimeCore {
                         FanApply::Rejected
                     };
                 };
+                self.log.logger().info(&format!(
+                    "Applying custom WMI fan sliders for {}: cpu={cpu_boost}%, gpu={gpu_boost}%",
+                    mode_config_key(mode)
+                ));
                 if !self.game_command(
                     HardwareCommand::Fan(FanCommand::SetMode(FanControlMode::Custom)),
                     "fan_mode",
@@ -806,8 +819,10 @@ impl AppRuntimeCore {
             .as_ref()
             .is_some_and(|w| w.with_view(|v| v.mode == crate::views_hw::QuickGamingMode::Tuning))
         {
-            self.windows
-                .close_surface(WindowSurfaceId::QuickGaming, &mut self.state.window_coordinator);
+            self.windows.close_surface(
+                WindowSurfaceId::QuickGaming,
+                &mut self.state.window_coordinator,
+            );
         }
     }
 
@@ -856,11 +871,8 @@ impl AppRuntimeCore {
                         .flatten()
                 });
                 if let Some(win_mode) = saved_windows {
-                    let _ = windows_power::apply(
-                        mode,
-                        Some(win_mode),
-                        self.live_mode_power_source(),
-                    );
+                    let _ =
+                        windows_power::apply(mode, Some(win_mode), self.live_mode_power_source());
                 } else if self.session_applied.windows.is_some() {
                     let _ = windows_power::apply(mode, None, self.live_mode_power_source());
                 }

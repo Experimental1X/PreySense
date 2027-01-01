@@ -62,6 +62,15 @@ pub enum PowerSourceKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[repr(u8)]
+pub enum GpuOc {
+    #[default]
+    Normal = 0,
+    Faster = 1,
+    Turbo = 2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[repr(u8)]
 pub enum GpuMuxMode {
     #[default]
     Optimus = 0,
