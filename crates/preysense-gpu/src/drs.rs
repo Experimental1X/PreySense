@@ -248,7 +248,7 @@ impl WindowsNvapiDrsSession {
         let init_status = guard_ffi_call(-1, || unsafe { fn_init() });
         if init_status != NVAPI_OK {
             return Err(format!(
-                "NvAPI_Initialize failed with status {init_status}."
+                "NvAPI_Initialize failed with NvAPI_Status={init_status}."
             ));
         }
 
@@ -257,7 +257,7 @@ impl WindowsNvapiDrsSession {
         let create_status = guard_ffi_call(-1, || unsafe { fn_create(&mut session) });
         if create_status != NVAPI_OK || session == 0 {
             return Err(format!(
-                "NvAPI_DRS_CreateSession failed with status {create_status}."
+                "NvAPI_DRS_CreateSession failed with NvAPI_Status={create_status}."
             ));
         }
 
@@ -275,7 +275,7 @@ impl WindowsNvapiDrsSession {
         let load_status = guard_ffi_call(-1, || unsafe { fn_load(drs.session) });
         if load_status != NVAPI_OK {
             return Err(format!(
-                "NvAPI_DRS_LoadSettings failed with status {load_status}."
+                "NvAPI_DRS_LoadSettings failed with NvAPI_Status={load_status}."
             ));
         }
 
@@ -286,7 +286,7 @@ impl WindowsNvapiDrsSession {
         });
         if base_status != NVAPI_OK || base_profile == 0 {
             return Err(format!(
-                "NvAPI_DRS_GetBaseProfile failed with status {base_status}."
+                "NvAPI_DRS_GetBaseProfile failed with NvAPI_Status={base_status}."
             ));
         }
         drs.base_profile = base_profile;
@@ -310,7 +310,7 @@ impl NvapiDrsSession for WindowsNvapiDrsSession {
             Ok(None)
         } else {
             Err(format!(
-                "NvAPI_DRS_GetSetting(0x{setting_id:08X}) failed with status {status}."
+                "NvAPI_DRS_GetSetting(0x{setting_id:08X}) failed with NvAPI_Status={status}."
             ))
         }
     }
@@ -327,7 +327,7 @@ impl NvapiDrsSession for WindowsNvapiDrsSession {
             Ok(())
         } else {
             Err(format!(
-                "NvAPI_DRS_SetSetting(0x{setting_id:08X}=0x{value:X}) failed with status {status}."
+                "NvAPI_DRS_SetSetting(0x{setting_id:08X}=0x{value:X}) failed with NvAPI_Status={status}."
             ))
         }
     }
@@ -342,7 +342,7 @@ impl NvapiDrsSession for WindowsNvapiDrsSession {
             Ok(())
         } else {
             Err(format!(
-                "NvAPI_DRS_RestoreProfileDefaultSetting(0x{setting_id:08X}) failed with status {status}."
+                "NvAPI_DRS_RestoreProfileDefaultSetting(0x{setting_id:08X}) failed with NvAPI_Status={status}."
             ))
         }
     }
@@ -356,7 +356,7 @@ impl NvapiDrsSession for WindowsNvapiDrsSession {
             Ok(())
         } else {
             Err(format!(
-                "NvAPI_DRS_SaveSettings failed with status {status}."
+                "NvAPI_DRS_SaveSettings failed with NvAPI_Status={status}."
             ))
         }
     }
@@ -391,32 +391,43 @@ pub fn set_global_optimus_preference_with<S: NvapiDrsSession>(
     Ok(pref)
 }
 
-/// Returns `true` when NVAPI DRS exports are available in System32 `nvapi64.dll`.
+/// Probes NVAPI DRS availability by calling `NvAPI_Initialize`, creating a DRS session,
+/// loading settings, and acquiring the base profile.
+pub fn probe_drs_available(allow_wake: bool) -> Result<(), String> {
+    WindowsNvapiDrsSession::open(allow_wake).map(|_| ())
+}
+
+/// Returns `true` when NVAPI (`NvAPI_Initialize`) and DRS base-profile session open succeed.
 pub fn is_drs_available(allow_wake: bool) -> bool {
-    let Ok(qi_ptr) = ensure_shared_nvapi_loaded_with_wake(allow_wake) else {
-        return false;
-    };
-    // SAFETY: Shared, process-pinned System32 `nvapi_QueryInterface` export.
-    let qi: unsafe extern "C" fn(u32) -> *const c_void = unsafe { std::mem::transmute(qi_ptr) };
-    [
-        NVAPI_ID_INITIALIZE,
-        NVAPI_ID_DRS_CREATE_SESSION,
-        NVAPI_ID_DRS_DESTROY_SESSION,
-        NVAPI_ID_DRS_LOAD_SETTINGS,
-        NVAPI_ID_DRS_SAVE_SETTINGS,
-        NVAPI_ID_DRS_GET_BASE_PROFILE,
-        NVAPI_ID_DRS_GET_SETTING,
-        NVAPI_ID_DRS_SET_SETTING,
-        NVAPI_ID_DRS_RESTORE_PROFILE_DEFAULT_SETTING,
-    ]
-    .into_iter()
-    .all(|id| safe_query_nvapi_interface_with_wake(qi, id, allow_wake).is_some())
+    match probe_drs_available(allow_wake) {
+        Ok(()) => true,
+        Err(err) => {
+            if allow_wake {
+                eprintln!("[PreySense][NVAPI DRS] is_drs_available(true) failed: {err}");
+            }
+            false
+        }
+    }
 }
 
 /// Reads the live global NVIDIA Control Panel Optimus preference from the NVAPI DRS base profile.
 pub fn read_global_optimus_preference(allow_wake: bool) -> Result<DrsGpuPreference, String> {
-    let mut session = WindowsNvapiDrsSession::open(allow_wake)?;
-    read_global_optimus_preference_with(&mut session)
+    let mut session = match WindowsNvapiDrsSession::open(allow_wake) {
+        Ok(s) => s,
+        Err(err) => {
+            if allow_wake {
+                eprintln!(
+                    "[PreySense][NVAPI DRS] read_global_optimus_preference open failed: {err}"
+                );
+            }
+            return Err(err);
+        }
+    };
+    read_global_optimus_preference_with(&mut session).inspect_err(|err| {
+        if allow_wake {
+            eprintln!("[PreySense][NVAPI DRS] read_global_optimus_preference failed: {err}");
+        }
+    })
 }
 
 /// Applies the global NVIDIA Control Panel Optimus preference on the NVAPI DRS base profile.

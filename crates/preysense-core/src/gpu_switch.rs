@@ -100,7 +100,8 @@ impl GpuDisplayReadout {
         let dds_unavailable = !self.dds_installed
             || effective_dds.is_some_and(|s| !s.is_supported && s.kmd_response == 0);
         !self.bios_discrete_active()
-            && self.firmware_mux_supported == Some(false)
+            && self.firmware_mux.is_none()
+            && self.firmware_mux_supported != Some(true)
             && self.nvidia_disabled != Some(true)
             && self.nvidia_adapter_present
             && dds_unavailable
@@ -228,7 +229,8 @@ pub fn read_display_state<H: GpuSwitchHw>(
             .dds_status
             .is_some_and(|s| !s.is_supported && s.kmd_response == 0);
     if !readout.bios_discrete_active()
-        && readout.firmware_mux_supported == Some(false)
+        && readout.firmware_mux.is_none()
+        && readout.firmware_mux_supported != Some(true)
         && readout.nvidia_disabled == Some(false)
         && readout.nvidia_adapter_present
         && dds_unavailable
@@ -402,6 +404,7 @@ pub fn switch_dds_tile<H: GpuSwitchHw>(
     };
     // Revalidate on the worker before opening DDS or changing an adapter. A click
     // can race the first dashboard snapshot or a firmware change.
+    let mut mux_probe_failed = false;
     let firmware_mux = if hw.firmware_mux_supported() == Some(false) {
         None
     } else {
@@ -409,10 +412,31 @@ pub fn switch_dds_tile<H: GpuSwitchHw>(
             Ok(Some(live)) => Some(live),
             _ if firmware_mux == Some(GpuMuxMode::Discrete) => firmware_mux,
             _ => {
-                return GpuSwitchReport::failed(tile, "Could not verify the BIOS GPU MUX.");
+                mux_probe_failed = true;
+                None
             }
         }
     };
+    if mux_probe_failed {
+        let can_try_drs = hw.firmware_mux_supported() != Some(true)
+            && !hw.bios_discrete_display()
+            && hw.nvidia_display_disabled() == Some(false)
+            && hw.nvidia_adapter_present()
+            && hw.drs_available();
+        if can_try_drs {
+            let dds_status = if hw.dds_installed() {
+                hw.dds_status(true)
+            } else {
+                None
+            };
+            let dds_unavailable = !hw.dds_installed()
+                || dds_status.is_some_and(|s| !s.is_supported && s.kmd_response == 0);
+            if dds_unavailable && let Some(pref) = preference_for_tile(tile) {
+                return switch_drs_preference(hw, tile, pref);
+            }
+        }
+        return GpuSwitchReport::failed(tile, "Could not verify the BIOS GPU MUX.");
+    }
     if firmware_mux == Some(GpuMuxMode::Discrete) || hw.bios_discrete_display() {
         if tile == GpuModeTile::Auto {
             return GpuSwitchReport::new(tile, GpuSwitchOutcome::ConfirmationRequired);
@@ -500,7 +524,7 @@ pub fn switch_dds_tile<H: GpuSwitchHw>(
         if !restoring
             && unsupported
             && firmware_mux.is_none()
-            && hw.firmware_mux_supported() == Some(false)
+            && hw.firmware_mux_supported() != Some(true)
             && hw.nvidia_display_disabled() == Some(false)
             && hw.nvidia_adapter_present()
             && hw.drs_available()
@@ -566,20 +590,24 @@ const IGPU_ONLY_DESKTOP_UNCONFIRMED: &str =
 /// rolled back by re-enabling the adapter.
 pub fn enter_igpu_only<H: GpuSwitchHw>(hw: &mut H) -> GpuSwitchReport {
     let tile = GpuModeTile::IgpuOnly;
-    if hw.firmware_mux_supported() == Some(false)
+    if hw.firmware_mux_supported() != Some(true)
         && !hw.bios_discrete_display()
         && hw.nvidia_display_disabled() == Some(false)
         && hw.nvidia_adapter_present()
         && hw.drs_available()
     {
-        let dds_status = if hw.dds_installed() {
-            hw.dds_status(true)
-        } else {
-            None
-        };
-        if !hw.dds_installed() || dds_status.is_some_and(|s| !s.is_supported && s.kmd_response == 0)
-        {
-            return switch_drs_preference(hw, tile, DrsGpuPreference::IgpuOnly);
+        let mux_is_confirmed = matches!(hw.read_firmware_mux(), Ok(Some(_)));
+        if !mux_is_confirmed && hw.firmware_mux_supported() != Some(true) {
+            let dds_status = if hw.dds_installed() {
+                hw.dds_status(true)
+            } else {
+                None
+            };
+            if !hw.dds_installed()
+                || dds_status.is_some_and(|s| !s.is_supported && s.kmd_response == 0)
+            {
+                return switch_drs_preference(hw, tile, DrsGpuPreference::IgpuOnly);
+            }
         }
     }
     let status = match validate_igpu_only(hw) {
@@ -1701,5 +1729,43 @@ mod tests {
         let mux_readout = read_display_state(&mut mux_hw, true, None);
         assert!(!mux_readout.is_drs_fallback_active(None));
         assert!(!mux_hw.events.iter().any(|e| e.starts_with("read_drs")));
+
+        // Fixed-Optimus laptop where BIOS MUX WMI fails/returns unknown (firmware_mux_supported == None)
+        // must still engage DRS fallback and disable dGPU Only.
+        let mut unknown_mux_hw = FakeHw {
+            disabled: Some(false),
+            adapter_present: true,
+            can_disable: false,
+            dds_installed: true,
+            dds_last: Some(DdsStatus {
+                is_supported: false,
+                is_automatic: false,
+                active_mux: DdsActiveMux::Unknown,
+                kmd_response: 0,
+                sr_type: 0,
+            }),
+            mux_supported: None,
+            mux_read_fails: true,
+            drs_available: true,
+            drs_preference: Some(DrsGpuPreference::Auto),
+            ..FakeHw::default()
+        };
+        let unknown_readout = read_display_state(&mut unknown_mux_hw, true, None);
+        assert_eq!(unknown_readout.firmware_mux_supported, None);
+        assert!(unknown_readout.is_drs_fallback_active(unknown_readout.dds_status));
+        let unknown_caps = unknown_readout.capabilities(unknown_readout.dds_status, false);
+        assert!(unknown_caps.auto.is_enabled());
+        assert!(unknown_caps.optimus.is_enabled());
+        assert!(unknown_caps.advanced_optimus.is_enabled());
+        assert!(unknown_caps.igpu_only.is_enabled());
+        assert!(!unknown_caps.dgpu_only.is_enabled());
+        assert_eq!(
+            switch_dds_tile(&mut unknown_mux_hw, GpuModeTile::Dgpu, None).outcome,
+            GpuSwitchOutcome::Applied
+        );
+        assert_eq!(
+            enter_igpu_only(&mut unknown_mux_hw).outcome,
+            GpuSwitchOutcome::Applied
+        );
     }
 }

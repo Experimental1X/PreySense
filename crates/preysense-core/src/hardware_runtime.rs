@@ -4226,10 +4226,10 @@ impl ProductionHardwareBackend {
         let bios_mux_supported = self.firmware_mux_supported();
         let dds_status = self.subsystems.dds.as_ref().and_then(|d| d.get_status().1);
         let dds_available = self.subsystems.dds.is_some();
-        let dds_unavailable = !dds_available
-            || dds_status.is_some_and(|s| !s.is_supported && s.kmd_response == 0);
+        let dds_unavailable =
+            !dds_available || dds_status.is_some_and(|s| !s.is_supported && s.kmd_response == 0);
         let is_drs_fallback_active = !discrete
-            && bios_mux_supported == Some(false)
+            && bios_mux_supported != Some(true)
             && disabled != Some(true)
             && single_adapter
             && dds_unavailable
@@ -4276,8 +4276,8 @@ impl ProductionHardwareBackend {
         // Release active GPU telemetry handles before altering adapter topology.
         self.release_gpu_resources_for_sleep();
 
-        // Fail closed unless the firmware confirmed it has no MUX — never assume Optimus/Auto
-        // on a failed readback or on an unrecognized readback from a known MUX.
+        // Fail closed unless the firmware confirmed it has no MUX or fixed-Optimus DRS fallback applies.
+        let mut mux_unverified_msg: Option<String> = None;
         let firmware_mux = if self.firmware_mux_supported() == Some(false) {
             None
         } else {
@@ -4285,18 +4285,15 @@ impl ProductionHardwareBackend {
                 GpuMuxProbe::Mode(mode) => Some(mode),
                 GpuMuxProbe::Unsupported if self.firmware_mux_supported() == Some(false) => None,
                 GpuMuxProbe::Unsupported => {
-                    return CommandResult::temp_unavailable(
-                        request_id,
-                        generation,
-                        "Unable to read current BIOS GPU MUX state; refusing to assume Optimus/Auto.",
+                    mux_unverified_msg = Some(
+                        "Unable to read current BIOS GPU MUX state; refusing to assume Optimus/Auto."
+                            .to_string(),
                     );
+                    None
                 }
                 GpuMuxProbe::Failed(e) => {
-                    return CommandResult::temp_unavailable(
-                        request_id,
-                        generation,
-                        format!("BIOS GPU MUX state could not be read: {e}"),
-                    );
+                    mux_unverified_msg = Some(format!("BIOS GPU MUX state could not be read: {e}"));
+                    None
                 }
             }
         };
@@ -4307,6 +4304,31 @@ impl ProductionHardwareBackend {
             .provider()
             .is_discrete_gpu_only_display()
             || firmware_mux == Some(GpuMuxMode::Discrete);
+
+        if let Some(err_msg) = mux_unverified_msg {
+            let can_drs_fallback = !bios_discrete
+                && self.firmware_mux_supported() != Some(true)
+                && tile != GpuModeTile::DgpuOnly
+                && self
+                    .subsystems
+                    .power_gate
+                    .provider()
+                    .read_nvidia_display_disabled()
+                    == Some(false)
+                && self
+                    .subsystems
+                    .power_gate
+                    .provider()
+                    .has_single_nvidia_display_adapter()
+                && self.subsystems.dds.as_ref().is_none_or(|d| {
+                    let (_, st) = d.get_status();
+                    st.is_some_and(|s| !s.is_supported && s.kmd_response == 0)
+                })
+                && preysense_gpu::drs::is_drs_available(true);
+            if !can_drs_fallback {
+                return CommandResult::temp_unavailable(request_id, generation, err_msg);
+            }
+        }
 
         match tile {
             GpuModeTile::Auto | GpuModeTile::Optimus | GpuModeTile::Dgpu => {
@@ -4388,7 +4410,7 @@ impl ProductionHardwareBackend {
                 let Some(dds) = &self.subsystems.dds else {
                     if !restoring_nvidia
                         && firmware_mux.is_none()
-                        && self.firmware_mux_supported() == Some(false)
+                        && self.firmware_mux_supported() != Some(true)
                         && self
                             .subsystems
                             .power_gate
@@ -4452,7 +4474,7 @@ impl ProductionHardwareBackend {
                 if before_status.is_some_and(|s| !s.is_supported && s.kmd_response == 0)
                     && !restoring_nvidia
                     && firmware_mux.is_none()
-                    && self.firmware_mux_supported() == Some(false)
+                    && self.firmware_mux_supported() != Some(true)
                     && self
                         .subsystems
                         .power_gate
@@ -4555,7 +4577,7 @@ impl ProductionHardwareBackend {
                     );
                 }
                 if firmware_mux.is_none()
-                    && self.firmware_mux_supported() == Some(false)
+                    && self.firmware_mux_supported() != Some(true)
                     && self
                         .subsystems
                         .power_gate
@@ -8349,13 +8371,18 @@ impl HardwareBackend for ProductionHardwareBackend {
         self.software_last_applied_percent = None;
         self.software_last_applied_rpm = None;
         self.software_last_native_recheck_ms = 0;
-        let fans_dirty = self.has_owned_fan_table()
-            || self.baselines.direct_ec_boost_applied
-            || self.wmi_fan_fallback_active
-            || matches!(
-                self.baselines.last_fan_mode,
-                Some(FanControlMode::Max | FanControlMode::Custom)
-            );
+        let preserve_legacy_wmi = (self.wmi_fan_fallback_active
+            || self.legacy_mode_caps.enabled
+            || self.is_wmi_fan_fallback_eligible())
+            && !self.has_owned_fan_table()
+            && !self.baselines.direct_ec_boost_applied;
+        let fans_dirty = !preserve_legacy_wmi
+            && (self.has_owned_fan_table()
+                || self.baselines.direct_ec_boost_applied
+                || matches!(
+                    self.baselines.last_fan_mode,
+                    Some(FanControlMode::Max | FanControlMode::Custom)
+                ));
         if fans_dirty && let Err(e) = self.restore_factory_fans() {
             needs_driver_for_retry = self.has_owned_fan_table();
             errors.push(format!("fans: {e}"));
@@ -11910,5 +11937,66 @@ mod wmi_fan_fallback_runtime_tests {
             fail_backend.baselines.last_fan_mode,
             Some(FanControlMode::Auto)
         );
+    }
+
+    #[test]
+    fn shutdown_preserves_legacy_wmi_turbo_and_custom_fan_state_without_reset_writes() {
+        // 1. Custom WMI fan fallback stays untouched on exit.
+        let (session, calls) = ScriptedFanWmiSession::new((1 << 0) | (1 << 3));
+        let mut backend = make_backend("Predator PH315-52", Box::new(session));
+        assert_eq!(backend.set_fan_boost(55, 65).unwrap(), (55, 65));
+        calls.lock().unwrap().clear();
+
+        backend.shutdown_and_restore().unwrap();
+        let writes_after_shutdown: Vec<_> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| {
+                matches!(
+                    m.as_str(),
+                    "SetGamingFanBehavior"
+                        | "SetGamingFanSpeed"
+                        | "SetGamingMiscSetting"
+                        | "SetGamingLED"
+                )
+            })
+            .cloned()
+            .collect();
+        assert!(
+            writes_after_shutdown.is_empty(),
+            "unexpected WMI writes on shutdown: {writes_after_shutdown:?}"
+        );
+
+        // 2. Legacy Turbo + Max fans + GPU OC stays untouched on exit.
+        let (legacy_session, legacy_calls) = ScriptedLegacyModeWmi::new();
+        let mut legacy_backend = make_backend("Predator PH315-52", Box::new(legacy_session));
+        assert_eq!(
+            legacy_backend.write_power_mode(PowerMode::Turbo).unwrap(),
+            PowerMode::Turbo
+        );
+        legacy_calls.lock().unwrap().clear();
+
+        legacy_backend.shutdown_and_restore().unwrap();
+        let legacy_writes_after_shutdown: Vec<_> = legacy_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| {
+                matches!(
+                    m.as_str(),
+                    "SetGamingFanBehavior"
+                        | "SetGamingFanSpeed"
+                        | "SetGamingMiscSetting"
+                        | "SetGamingLED"
+                )
+            })
+            .cloned()
+            .collect();
+        assert!(
+            legacy_writes_after_shutdown.is_empty(),
+            "unexpected legacy WMI writes on shutdown: {legacy_writes_after_shutdown:?}"
+        );
+        assert_eq!(legacy_backend.read_power_mode().unwrap(), PowerMode::Turbo);
     }
 }

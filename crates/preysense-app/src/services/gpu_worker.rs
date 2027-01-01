@@ -76,6 +76,7 @@ pub struct GpuJobReport {
     /// `None` when NVIDIA process detection is unavailable.
     pub active_apps: Option<Vec<String>>,
     pub display: Option<ActiveDisplaySummary>,
+    pub drs_error: Option<String>,
 }
 
 /// In-flight job; dropping it abandons the result without blocking.
@@ -268,6 +269,7 @@ fn run_gpu_job(hw: &mut ProductionGpuSwitchHw, job: GpuJob, ctx: GpuJobContext) 
         switch: None,
         active_apps: None,
         display: None,
+        drs_error: None,
     };
     match job {
         GpuJob::Refresh {
@@ -336,6 +338,7 @@ fn run_gpu_job(hw: &mut ProductionGpuSwitchHw, job: GpuJob, ctx: GpuJobContext) 
             report.switch = Some(switch);
         }
     }
+    report.drs_error = hw.last_drs_error.take();
     report
 }
 
@@ -377,6 +380,7 @@ struct ProductionGpuSwitchHw {
     auto_refresh_source: Option<PowerSourceKind>,
     wmi: Option<ThreadedMtaWmiSession>,
     display: Option<DisplayManager<Win32DisplayOsAdapter>>,
+    last_drs_error: Option<String>,
 }
 
 impl ProductionGpuSwitchHw {
@@ -391,6 +395,7 @@ impl ProductionGpuSwitchHw {
             auto_refresh_source,
             wmi: None,
             display: None,
+            last_drs_error: None,
         }
     }
 
@@ -555,7 +560,15 @@ impl GpuSwitchHw for ProductionGpuSwitchHw {
     }
 
     fn read_drs_preference(&mut self, allow_wake: bool) -> Option<DrsGpuPreference> {
-        read_global_optimus_preference(allow_wake).ok()
+        match read_global_optimus_preference(allow_wake) {
+            Ok(pref) => Some(pref),
+            Err(err) => {
+                if allow_wake {
+                    self.last_drs_error = Some(err);
+                }
+                None
+            }
+        }
     }
 
     fn write_drs_preference(&mut self, pref: DrsGpuPreference) -> Result<(), String> {

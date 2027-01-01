@@ -7629,7 +7629,13 @@ impl AppRuntimeCore {
             switch,
             active_apps,
             display,
+            drs_error,
         } = report;
+        if let Some(err) = drs_error {
+            self.log
+                .logger()
+                .warn(&format!("NVAPI DRS fallback: {err}"));
+        }
         if self.shut_down
             || switch
                 .as_ref()
@@ -16266,6 +16272,7 @@ mod tests {
             }),
             active_apps: None,
             display: None,
+            drs_error: None,
         });
         core.shutdown();
         drop(core);
@@ -16416,6 +16423,7 @@ mod tests {
             }),
             active_apps: None,
             display: None,
+            drs_error: None,
         });
         assert_eq!(core.state.active_mux_mode, Some(GpuMuxMode::Discrete));
         assert_eq!(core.state.active_gpu_tile, Some(GpuModeTile::DgpuOnly));
@@ -16446,6 +16454,7 @@ mod tests {
             }),
             active_apps: None,
             display: None,
+            drs_error: None,
         });
         assert_eq!(core.state.active_mux_mode, Some(GpuMuxMode::Discrete));
         assert_eq!(core.state.active_gpu_tile, Some(GpuModeTile::DgpuOnly));

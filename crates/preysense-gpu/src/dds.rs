@@ -416,7 +416,9 @@ impl GpuModeCapabilityEvaluator {
             GpuModeState::supported()
         };
 
-        let dgpu_only = if input.is_bios_mux_supported == Some(false) {
+        let dgpu_only = if input.is_bios_mux_supported == Some(false)
+            || input.is_drs_fallback_active
+        {
             GpuModeState::unsupported("BIOS discrete GPU MUX is not supported on this hardware.")
         } else if input.is_switch_in_progress {
             GpuModeState::unavailable("GPU mode switch in progress.")
