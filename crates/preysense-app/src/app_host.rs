@@ -7466,10 +7466,12 @@ impl AppRuntimeCore {
     fn dashboard_gpu_tile(&self, preference: u8) -> Option<GpuModeTile> {
         let active = self.state.active_gpu_tile;
         if matches!(active, None | Some(GpuModeTile::Auto))
-            && self.last_dds_status.is_none()
+            && !self
+                .last_dds_status
+                .is_some_and(|s| s.has_known_selection())
             && preference == preysense_gpu::dds::DdsDisplayMode::Optimus as u8
             && self.gpu_readout.is_some_and(|r| {
-                r.dds_installed
+                (r.dds_installed || r.drs_available)
                     && r.nvidia_adapter_present
                     && r.nvidia_disabled == Some(false)
                     && !r.bios_discrete_active()
@@ -7784,6 +7786,9 @@ impl AppRuntimeCore {
             self.last_dds_status = None;
         } else if let Some(status) = readout.dds_status {
             self.last_dds_status = Some(status);
+        }
+        if readout.drs_available && readout.drs_preference.is_none() {
+            readout.drs_preference = self.gpu_readout.and_then(|r| r.drs_preference);
         }
         if let Some(tile) = readout.active_tile(self.last_dds_status) {
             self.state.active_gpu_tile = Some(tile);
@@ -12867,7 +12872,11 @@ impl AppRuntimeCore {
     }
 
     fn request_gpu_mode_tile(&mut self, tile: GpuModeTile) {
+        let drs_fallback = self
+            .gpu_readout
+            .is_some_and(|r| r.is_drs_fallback_active(self.last_dds_status));
         if tile == GpuModeTile::IgpuOnly
+            && !drs_fallback
             && matches!(
                 self.state.active_gpu_tile,
                 Some(GpuModeTile::IgpuOnly | GpuModeTile::Dgpu | GpuModeTile::DgpuOnly)
@@ -12914,6 +12923,7 @@ impl AppRuntimeCore {
             return;
         }
         if tile == GpuModeTile::IgpuOnly
+            && !drs_fallback
             && !bios_discrete
             && self.state.active_gpu_tile != Some(GpuModeTile::IgpuOnly)
             && !self.simulate_mode

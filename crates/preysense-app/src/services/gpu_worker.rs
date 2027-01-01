@@ -22,6 +22,10 @@ use preysense_core::hardware_runtime::{
     GpuSwitchHandles, ThreadedMtaWmiSession, probe_gpu_mux_on, write_gpu_mux_on,
 };
 use preysense_gpu::dds::{DdsDisplayMode, DdsStatus, DdsSwitchResult};
+use preysense_gpu::drs::{
+    DrsGpuPreference, is_drs_available, read_global_optimus_preference,
+    set_global_optimus_preference,
+};
 use preysense_gpu::power_gate::{GpuPowerStateProvider, POWER_DEVICE_D0};
 
 use crate::services::display_platform::{
@@ -320,6 +324,10 @@ fn run_gpu_job(hw: &mut ProductionGpuSwitchHw, job: GpuJob, ctx: GpuJobContext) 
                 } else {
                     gpu_switch::read_display_state(hw, false, ctx.firmware_mux)
                 };
+                if let Some(pref) = switch.drs_preference {
+                    report.readout.drs_available = true;
+                    report.readout.drs_preference = Some(pref);
+                }
                 if switch.topology_changed {
                     report.display = Some(hw.settled_display_summary());
                 }
@@ -537,6 +545,18 @@ impl GpuSwitchHw for ProductionGpuSwitchHw {
 
     fn wait(&mut self, delay: Duration) -> bool {
         cancel_aware_sleep(&self.cancel, delay)
+    }
+
+    fn drs_available(&self) -> bool {
+        is_drs_available(true)
+    }
+
+    fn read_drs_preference(&mut self, allow_wake: bool) -> Option<DrsGpuPreference> {
+        read_global_optimus_preference(allow_wake).ok()
+    }
+
+    fn write_drs_preference(&mut self, pref: DrsGpuPreference) -> Result<(), String> {
+        set_global_optimus_preference(pref).map(|_| ())
     }
 }
 

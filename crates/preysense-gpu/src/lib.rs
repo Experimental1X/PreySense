@@ -3,6 +3,7 @@
 
 pub mod active_apps;
 pub mod dds;
+pub mod drs;
 pub mod nvapi_thermal;
 pub mod nvml;
 pub mod nvpcf;

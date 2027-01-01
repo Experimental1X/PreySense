@@ -8,6 +8,7 @@ use preysense_contracts::{GpuModeTile, GpuMuxMode, PowerSourceKind};
 use preysense_gpu::dds::{
     DdsActiveMux, DdsDisplayMode, DdsStatus, DdsSwitchResult, GpuModeEvalInput,
 };
+use preysense_gpu::drs::{DrsGpuPreference, preference_for_tile};
 
 use crate::display::{DisplayManager, DisplayOsAdapter, DisplayTarget, DisplayWritePurpose};
 
@@ -57,6 +58,18 @@ pub trait GpuSwitchHw {
     fn apply_post_switch_refresh(&mut self, previous_hz: u32) -> Option<u32>;
     /// Sleeps for `delay`; returns `false` when the app is shutting down.
     fn wait(&mut self, delay: Duration) -> bool;
+    /// Returns `true` when NVAPI Driver Settings (DRS) global Optimus fallback is usable.
+    fn drs_available(&self) -> bool {
+        false
+    }
+    /// Reads the live global NVIDIA Control Panel Optimus DRS preference.
+    fn read_drs_preference(&mut self, _allow_wake: bool) -> Option<DrsGpuPreference> {
+        None
+    }
+    /// Applies the target global NVIDIA Control Panel Optimus DRS preference.
+    fn write_drs_preference(&mut self, _pref: DrsGpuPreference) -> Result<(), String> {
+        Err("NVAPI DRS fallback is unavailable.".into())
+    }
 }
 
 /// Passive or startup snapshot of GPU display routing.
@@ -71,12 +84,27 @@ pub struct GpuDisplayReadout {
     pub desktop_allows_disable: bool,
     pub dds_installed: bool,
     pub dds_status: Option<DdsStatus>,
+    pub drs_available: bool,
+    pub drs_preference: Option<DrsGpuPreference>,
 }
 
 impl GpuDisplayReadout {
     /// Firmware Discrete overrides even a cached DDS selection from a previous route.
     pub fn bios_discrete_active(&self) -> bool {
         self.bios_discrete || self.firmware_mux == Some(GpuMuxMode::Discrete)
+    }
+
+    /// True when the system is a fixed-Optimus laptop (no BIOS MUX, no DDS) with NVAPI DRS.
+    pub fn is_drs_fallback_active(&self, dds_status: Option<DdsStatus>) -> bool {
+        let effective_dds = dds_status.or(self.dds_status);
+        let dds_unavailable = !self.dds_installed
+            || effective_dds.is_some_and(|s| !s.is_supported && s.kmd_response == 0);
+        !self.bios_discrete_active()
+            && self.firmware_mux_supported == Some(false)
+            && self.nvidia_disabled != Some(true)
+            && self.nvidia_adapter_present
+            && dds_unavailable
+            && self.drs_available
     }
 
     /// Hybrid routing can use DDS only after the BIOS check.
@@ -89,6 +117,13 @@ impl GpuDisplayReadout {
         }
         if let Some(status) = dds_status.filter(DdsStatus::has_known_selection) {
             return Some(dds_status_tile(&status));
+        }
+        if self.is_drs_fallback_active(dds_status) {
+            return Some(match self.drs_preference {
+                Some(DrsGpuPreference::Dgpu) => GpuModeTile::Dgpu,
+                Some(DrsGpuPreference::IgpuOnly) => GpuModeTile::IgpuOnly,
+                Some(DrsGpuPreference::Auto) | None => GpuModeTile::Auto,
+            });
         }
         match self.firmware_mux {
             Some(GpuMuxMode::Discrete) => Some(GpuModeTile::DgpuOnly),
@@ -104,8 +139,10 @@ impl GpuDisplayReadout {
         switching: bool,
     ) -> preysense_gpu::dds::GpuModeCapabilities {
         use preysense_gpu::dds::{GpuModeCapabilityEvaluator, GpuModeState};
+        let is_drs = self.is_drs_fallback_active(status);
         let mut caps = GpuModeCapabilityEvaluator::evaluate(self.eval_input(status, switching));
-        if caps.igpu_only.is_enabled()
+        if !is_drs
+            && caps.igpu_only.is_enabled()
             && self.nvidia_disabled != Some(true)
             && (!self.desktop_allows_disable
                 || self.firmware_mux == Some(GpuMuxMode::Discrete)
@@ -136,6 +173,7 @@ impl GpuDisplayReadout {
             has_dds_blockers: false,
             nvidia_adapter_present: self.nvidia_adapter_present,
             dds_initialization_may_recover: false,
+            is_drs_fallback_active: self.is_drs_fallback_active(dds_status),
         }
     }
 }
@@ -185,6 +223,20 @@ pub fn read_display_state<H: GpuSwitchHw>(
     {
         readout.dds_status = hw.dds_status(allow_wake);
     }
+    let dds_unavailable = !readout.dds_installed
+        || readout
+            .dds_status
+            .is_some_and(|s| !s.is_supported && s.kmd_response == 0);
+    if !readout.bios_discrete_active()
+        && readout.firmware_mux_supported == Some(false)
+        && readout.nvidia_disabled == Some(false)
+        && readout.nvidia_adapter_present
+        && dds_unavailable
+        && hw.drs_available()
+    {
+        readout.drs_available = true;
+        readout.drs_preference = hw.read_drs_preference(allow_wake);
+    }
     readout
 }
 
@@ -213,6 +265,8 @@ pub fn read_routing_state<H: GpuSwitchHw>(
             && hw.can_disable_nvidia_display_adapter(),
         dds_installed: !bios_discrete && hw.dds_installed(),
         dds_status: None,
+        drs_available: false,
+        drs_preference: None,
     }
 }
 
@@ -233,6 +287,7 @@ pub struct GpuSwitchReport {
     pub tile: GpuModeTile,
     pub outcome: GpuSwitchOutcome,
     pub dds_status: Option<DdsStatus>,
+    pub drs_preference: Option<DrsGpuPreference>,
     /// Topology changed (adapter toggled or DDS committed); GPU handles must be reacquired.
     pub topology_changed: bool,
     pub applied_refresh_hz: Option<u32>,
@@ -244,6 +299,7 @@ impl GpuSwitchReport {
             tile,
             outcome,
             dds_status: None,
+            drs_preference: None,
             topology_changed: false,
             applied_refresh_hz: None,
         }
@@ -252,6 +308,20 @@ impl GpuSwitchReport {
     fn failed(tile: GpuModeTile, message: impl Into<String>) -> Self {
         Self::new(tile, GpuSwitchOutcome::Failed(message.into()))
     }
+}
+
+fn switch_drs_preference<H: GpuSwitchHw>(
+    hw: &mut H,
+    tile: GpuModeTile,
+    pref: DrsGpuPreference,
+) -> GpuSwitchReport {
+    if let Err(err) = hw.write_drs_preference(pref) {
+        return GpuSwitchReport::failed(tile, err);
+    }
+    let confirmed = hw.read_drs_preference(true).unwrap_or(pref);
+    let mut report = GpuSwitchReport::new(tile, GpuSwitchOutcome::Applied);
+    report.drs_preference = Some(confirmed);
+    report
 }
 
 enum Poll<T> {
@@ -429,6 +499,17 @@ pub fn switch_dds_tile<H: GpuSwitchHw>(
             !dds_installed || current.is_some_and(|s| !s.is_supported && s.kmd_response == 0);
         if !restoring
             && unsupported
+            && firmware_mux.is_none()
+            && hw.firmware_mux_supported() == Some(false)
+            && hw.nvidia_display_disabled() == Some(false)
+            && hw.nvidia_adapter_present()
+            && hw.drs_available()
+            && let Some(pref) = preference_for_tile(tile)
+        {
+            return switch_drs_preference(hw, tile, pref);
+        }
+        if !restoring
+            && unsupported
             && firmware_mux == Some(GpuMuxMode::Automatic)
             && tile == GpuModeTile::Auto
         {
@@ -485,6 +566,22 @@ const IGPU_ONLY_DESKTOP_UNCONFIRMED: &str =
 /// rolled back by re-enabling the adapter.
 pub fn enter_igpu_only<H: GpuSwitchHw>(hw: &mut H) -> GpuSwitchReport {
     let tile = GpuModeTile::IgpuOnly;
+    if hw.firmware_mux_supported() == Some(false)
+        && !hw.bios_discrete_display()
+        && hw.nvidia_display_disabled() == Some(false)
+        && hw.nvidia_adapter_present()
+        && hw.drs_available()
+    {
+        let dds_status = if hw.dds_installed() {
+            hw.dds_status(true)
+        } else {
+            None
+        };
+        if !hw.dds_installed() || dds_status.is_some_and(|s| !s.is_supported && s.kmd_response == 0)
+        {
+            return switch_drs_preference(hw, tile, DrsGpuPreference::IgpuOnly);
+        }
+    }
     let status = match validate_igpu_only(hw) {
         Ok(status) => status,
         Err(report) => return report,
@@ -698,9 +795,13 @@ pub fn stage_bios_mux<H: GpuSwitchHw>(
         return GpuSwitchReport::new(tile, outcome);
     }
     match hw.write_firmware_mux(mux) {
-        Ok(()) if hw.read_firmware_mux() == Ok(Some(mux)) =>
-            GpuSwitchReport::new(tile, GpuSwitchOutcome::RebootRequired),
-        Ok(()) => GpuSwitchReport::failed(tile, "BIOS GPU MUX readback did not confirm the requested mode."),
+        Ok(()) if hw.read_firmware_mux() == Ok(Some(mux)) => {
+            GpuSwitchReport::new(tile, GpuSwitchOutcome::RebootRequired)
+        }
+        Ok(()) => GpuSwitchReport::failed(
+            tile,
+            "BIOS GPU MUX readback did not confirm the requested mode.",
+        ),
         Err(e) => GpuSwitchReport::failed(tile, format!("Could not set the GPU mode: {e}")),
     }
 }
@@ -836,6 +937,8 @@ mod tests {
         mux_supported: Option<bool>,
         /// Background probes are refused (dGPU asleep or the panel on NVIDIA).
         passive_probe_blocked: bool,
+        drs_available: bool,
+        drs_preference: Option<DrsGpuPreference>,
         cancel_after_waits: Option<usize>,
         waits: usize,
         events: Vec<String>,
@@ -944,6 +1047,18 @@ mod tests {
         fn wait(&mut self, _delay: Duration) -> bool {
             self.waits += 1;
             self.cancel_after_waits.is_none_or(|n| self.waits <= n)
+        }
+        fn drs_available(&self) -> bool {
+            self.drs_available
+        }
+        fn read_drs_preference(&mut self, allow_wake: bool) -> Option<DrsGpuPreference> {
+            self.events.push(format!("read_drs({allow_wake})"));
+            self.drs_preference
+        }
+        fn write_drs_preference(&mut self, pref: DrsGpuPreference) -> Result<(), String> {
+            self.events.push(format!("write_drs({pref:?})"));
+            self.drs_preference = Some(pref);
+            Ok(())
         }
     }
 
@@ -1421,7 +1536,12 @@ mod tests {
             dds_installed: true,
             ..GpuDisplayReadout::default()
         };
-        assert!(hybrid_readout.capabilities(live, false).igpu_only.is_enabled());
+        assert!(
+            hybrid_readout
+                .capabilities(live, false)
+                .igpu_only
+                .is_enabled()
+        );
         assert!(
             !hybrid_readout
                 .capabilities(Some(status(true, DdsActiveMux::Dgpu)), false)
@@ -1518,5 +1638,68 @@ mod tests {
         assert_eq!(gpu_mode_preference(GpuModeTile::Auto), Some(1));
         assert_eq!(gpu_mode_preference(GpuModeTile::Dgpu), Some(2));
         assert_eq!(gpu_mode_preference(GpuModeTile::IgpuOnly), None);
+    }
+
+    #[test]
+    fn fixed_optimus_drs_fallback_switches_auto_optimus_dgpu_and_igpu_only() {
+        let mut hw = FakeHw {
+            disabled: Some(false),
+            adapter_present: true,
+            can_disable: false,
+            dds_installed: true,
+            dds_last: Some(DdsStatus {
+                is_supported: false,
+                is_automatic: false,
+                active_mux: DdsActiveMux::Unknown,
+                kmd_response: 0,
+                sr_type: 0,
+            }),
+            mux_supported: Some(false),
+            drs_available: true,
+            drs_preference: Some(DrsGpuPreference::Auto),
+            ..FakeHw::default()
+        };
+
+        let readout = read_display_state(&mut hw, true, None);
+        assert!(readout.drs_available);
+        assert!(readout.is_drs_fallback_active(readout.dds_status));
+        assert_eq!(
+            readout.active_tile(readout.dds_status),
+            Some(GpuModeTile::Auto)
+        );
+
+        let caps = readout.capabilities(readout.dds_status, false);
+        assert!(caps.auto.is_enabled());
+        assert!(caps.optimus.is_enabled());
+        assert!(caps.advanced_optimus.is_enabled());
+        assert!(caps.igpu_only.is_enabled());
+        assert!(!caps.dgpu_only.is_enabled());
+
+        let dgpu_report = switch_dds_tile(&mut hw, GpuModeTile::Dgpu, None);
+        assert_eq!(dgpu_report.outcome, GpuSwitchOutcome::Applied);
+        assert_eq!(dgpu_report.drs_preference, Some(DrsGpuPreference::Dgpu));
+        assert!(!dgpu_report.topology_changed);
+
+        let igpu_report = enter_igpu_only(&mut hw);
+        assert_eq!(igpu_report.outcome, GpuSwitchOutcome::Applied);
+        assert_eq!(igpu_report.drs_preference, Some(DrsGpuPreference::IgpuOnly));
+        assert!(!igpu_report.topology_changed);
+        assert!(!hw.events.iter().any(|e| e.starts_with("set_enabled")));
+
+        let opt_report = switch_dds_tile(&mut hw, GpuModeTile::Optimus, None);
+        assert_eq!(opt_report.outcome, GpuSwitchOutcome::Applied);
+        assert_eq!(opt_report.drs_preference, Some(DrsGpuPreference::Auto));
+
+        let auto_report = switch_dds_tile(&mut hw, GpuModeTile::Auto, None);
+        assert_eq!(auto_report.outcome, GpuSwitchOutcome::Applied);
+        assert_eq!(auto_report.drs_preference, Some(DrsGpuPreference::Auto));
+
+        // MUX-capable laptop must never engage DRS fallback even if drs_available is true.
+        let mut mux_hw = hybrid();
+        mux_hw.drs_available = true;
+        mux_hw.dds_installed = false;
+        let mux_readout = read_display_state(&mut mux_hw, true, None);
+        assert!(!mux_readout.is_drs_fallback_active(None));
+        assert!(!mux_hw.events.iter().any(|e| e.starts_with("read_drs")));
     }
 }

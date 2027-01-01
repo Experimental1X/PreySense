@@ -4372,6 +4372,29 @@ impl ProductionHardwareBackend {
                     _ => unreachable!(),
                 };
                 let Some(dds) = &self.subsystems.dds else {
+                    if !restoring_nvidia
+                        && firmware_mux.is_none()
+                        && self.firmware_mux_supported() == Some(false)
+                        && self
+                            .subsystems
+                            .power_gate
+                            .provider()
+                            .has_single_nvidia_display_adapter()
+                        && preysense_gpu::drs::is_drs_available(true)
+                        && let Some(pref) = preysense_gpu::drs::preference_for_tile(tile)
+                    {
+                        return match preysense_gpu::drs::set_global_optimus_preference(pref) {
+                            Ok(actual) => CommandResult::applied(
+                                request_id,
+                                generation,
+                                Some(serde_json::json!({
+                                    "tile": gpu_mode_tile_name(tile),
+                                    "drs": format!("{actual:?}"),
+                                })),
+                            ),
+                            Err(e) => CommandResult::failed(request_id, generation, e),
+                        };
+                    }
                     if restoring_nvidia {
                         if tile == GpuModeTile::Auto {
                             return CommandResult::applied(
@@ -4412,6 +4435,30 @@ impl ProductionHardwareBackend {
                     );
                 };
                 let (_, before_status) = dds.get_status();
+                if before_status.is_some_and(|s| !s.is_supported && s.kmd_response == 0)
+                    && !restoring_nvidia
+                    && firmware_mux.is_none()
+                    && self.firmware_mux_supported() == Some(false)
+                    && self
+                        .subsystems
+                        .power_gate
+                        .provider()
+                        .has_single_nvidia_display_adapter()
+                    && preysense_gpu::drs::is_drs_available(true)
+                    && let Some(pref) = preysense_gpu::drs::preference_for_tile(tile)
+                {
+                    return match preysense_gpu::drs::set_global_optimus_preference(pref) {
+                        Ok(actual) => CommandResult::applied(
+                            request_id,
+                            generation,
+                            Some(serde_json::json!({
+                                "tile": gpu_mode_tile_name(tile),
+                                "drs": format!("{actual:?}"),
+                            })),
+                        ),
+                        Err(e) => CommandResult::failed(request_id, generation, e),
+                    };
+                }
                 if before_status.is_some_and(|s| s.matches(target_mode)) {
                     if restoring_nvidia {
                         return CommandResult::applied(
@@ -4492,6 +4539,41 @@ impl ProductionHardwareBackend {
                         generation,
                         "Cannot disable NVIDIA adapter while discrete-only BIOS MUX is active.",
                     );
+                }
+                if firmware_mux.is_none()
+                    && self.firmware_mux_supported() == Some(false)
+                    && self
+                        .subsystems
+                        .power_gate
+                        .provider()
+                        .read_nvidia_display_disabled()
+                        == Some(false)
+                    && self
+                        .subsystems
+                        .power_gate
+                        .provider()
+                        .has_single_nvidia_display_adapter()
+                    && preysense_gpu::drs::is_drs_available(true)
+                {
+                    let dds_unsupported = self.subsystems.dds.as_ref().is_none_or(|d| {
+                        let (_, s) = d.get_status();
+                        s.is_some_and(|st| !st.is_supported && st.kmd_response == 0)
+                    });
+                    if dds_unsupported {
+                        return match preysense_gpu::drs::set_global_optimus_preference(
+                            preysense_gpu::drs::DrsGpuPreference::IgpuOnly,
+                        ) {
+                            Ok(actual) => CommandResult::applied(
+                                request_id,
+                                generation,
+                                Some(serde_json::json!({
+                                    "tile": "IgpuOnly",
+                                    "drs": format!("{actual:?}"),
+                                })),
+                            ),
+                            Err(e) => CommandResult::failed(request_id, generation, e),
+                        };
+                    }
                 }
                 let handles = self.gpu_switch_handles();
                 let Some(display) = self.subsystems.display_manager.as_mut() else {

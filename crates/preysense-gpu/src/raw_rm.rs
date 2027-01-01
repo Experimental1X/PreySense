@@ -1059,14 +1059,20 @@ static SHARED_NVAPI_QI: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
 /// Loads `nvapi64.dll` strictly from System32 once and keeps it pinned (matching C# contract).
 pub fn ensure_shared_nvapi_loaded() -> Result<*const c_void, String> {
-    if !native_nvidia_awake() {
+    ensure_shared_nvapi_loaded_with_wake(false)
+}
+
+pub(crate) fn ensure_shared_nvapi_loaded_with_wake(
+    allow_wake: bool,
+) -> Result<*const c_void, String> {
+    if !allow_wake && !native_nvidia_awake() {
         return Err("NVIDIA D0 state unconfirmed.".into());
     }
     if let Some(&ptr) = SHARED_NVAPI_QI.get() {
         return Ok(ptr as *const c_void);
     }
     let mut guard = try_lock_unpoisoned(&SHARED_NVAPI).ok_or(GPU_BUSY)?;
-    if !native_nvidia_awake() {
+    if !allow_wake && !native_nvidia_awake() {
         return Err("NVIDIA D0 state unconfirmed.".into());
     }
     if guard.is_none() {
@@ -1109,9 +1115,17 @@ pub fn safe_query_nvapi_interface(
     qi: unsafe extern "C" fn(u32) -> *const c_void,
     id: u32,
 ) -> Option<*const c_void> {
+    safe_query_nvapi_interface_with_wake(qi, id, false)
+}
+
+pub(crate) fn safe_query_nvapi_interface_with_wake(
+    qi: unsafe extern "C" fn(u32) -> *const c_void,
+    id: u32,
+    allow_wake: bool,
+) -> Option<*const c_void> {
     // A safe caller can supply an arbitrary unsafe function. Only invoke the
     // verified export of the pinned system DLL, after a fresh passive check.
-    if qi as *const c_void != ensure_shared_nvapi_loaded().ok()? {
+    if qi as *const c_void != ensure_shared_nvapi_loaded_with_wake(allow_wake).ok()? {
         return None;
     }
     guard_ffi_call(None, || {

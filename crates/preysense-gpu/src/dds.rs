@@ -252,6 +252,7 @@ pub struct GpuModeEvalInput {
     pub has_dds_blockers: bool,
     pub nvidia_adapter_present: bool,
     pub dds_initialization_may_recover: bool,
+    pub is_drs_fallback_active: bool,
 }
 
 /// Pure evaluator mapping hardware/firmware signals to per-mode availability without waking dGPU.
@@ -368,7 +369,14 @@ impl GpuModeCapabilityEvaluator {
             None
         };
 
-        let (optimus, advanced_optimus) = if effective_dds == Some(false) {
+        let (optimus, advanced_optimus) = if input.is_drs_fallback_active {
+            if input.is_switch_in_progress {
+                let u = GpuModeState::unavailable("GPU mode switch in progress.");
+                (u.clone(), u)
+            } else {
+                (GpuModeState::supported(), GpuModeState::supported())
+            }
+        } else if effective_dds == Some(false) {
             let unsup = GpuModeState::unsupported(
                 "NVIDIA Advanced Optimus (DDS) is not supported on this hardware.",
             );
@@ -382,6 +390,8 @@ impl GpuModeCapabilityEvaluator {
 
         let igpu_only = if input.is_switch_in_progress {
             GpuModeState::unavailable("GPU mode switch in progress.")
+        } else if input.is_drs_fallback_active {
+            GpuModeState::supported()
         } else if input.nvidia_display_disabled.is_none() && !input.nvidia_adapter_present {
             GpuModeState::unsupported("Windows did not confirm a single NVIDIA display adapter.")
         } else if input.was_dds_supported != Some(true)
@@ -414,10 +424,12 @@ impl GpuModeCapabilityEvaluator {
             GpuModeState::supported()
         };
 
-        let auto = if effective_dds == Some(false) && input.is_bios_mux_supported == Some(false) {
-            GpuModeState::unsupported("Switchable GPU modes are not supported on this hardware.")
-        } else if input.is_switch_in_progress {
+        let auto = if input.is_switch_in_progress {
             GpuModeState::unavailable("GPU mode switch in progress.")
+        } else if input.is_drs_fallback_active {
+            GpuModeState::supported()
+        } else if effective_dds == Some(false) && input.is_bios_mux_supported == Some(false) {
+            GpuModeState::unsupported("Switchable GPU modes are not supported on this hardware.")
         } else if effective_dds == Some(true)
             && input.is_bios_mux_supported != Some(true)
             && let Some(reason) = dds_unavail_reason
