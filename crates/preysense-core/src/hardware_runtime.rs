@@ -2700,7 +2700,7 @@ impl ProductionHardwareBackend {
         prev_fan_mode: Option<FanControlMode>,
         prev_wmi_fan_fallback: (bool, Option<[u8; 2]>),
     ) {
-        let turbo_was_on = prev_turbo_flag.unwrap_or(false);
+        let turbo_was_on = prev_turbo_flag.unwrap_or(false) || prev_turbo_led.unwrap_or(false);
         if let Some(oc) = prev_gpu_oc {
             let _ = self.write_legacy_gpu_oc(oc, turbo_was_on);
         }
@@ -2717,9 +2717,11 @@ impl ProductionHardwareBackend {
             && let Some([cpu, gpu]) = prev_wmi_fan_fallback.1
         {
             let _ = self.set_wmi_fan_boost_fallback(cpu, gpu);
-        } else if prev_fan_mode == Some(FanControlMode::Max) {
+        } else if prev_fan_mode == Some(FanControlMode::Max) || turbo_was_on {
             let _ = self.set_fan_mode(FanControlMode::Max);
-        } else if prev_fan_mode == Some(FanControlMode::Auto) || turbo_was_on {
+        } else if self.baselines.last_fan_mode != prev_fan_mode
+            || prev_fan_mode == Some(FanControlMode::Auto)
+        {
             let _ = self.set_fan_mode(FanControlMode::Auto);
         }
     }
@@ -2814,6 +2816,8 @@ impl ProductionHardwareBackend {
                     ops.push(format!("gpu_oc=0x{p:03X}"));
                 }
                 if prev_turbo_flag == Some(true)
+                    || prev_turbo_led == Some(true)
+                    || prev_fan_mode == Some(FanControlMode::Max)
                     || self.baselines.last_power_mode == Some(PowerMode::Turbo)
                 {
                     self.set_fan_mode(FanControlMode::Auto)?;
@@ -3291,19 +3295,23 @@ impl ProductionHardwareBackend {
             ));
         }
         if !wmi_fallback::has_controllable_slots(mask) {
-            let telemetry_has_fans = self
-                .baselines
-                .last_valid_fans
-                .as_ref()
-                .is_some_and(|f| f.cpu_rpm.value.is_some() || f.gpu_rpm.value.is_some())
-                || self
-                    .read_wmi_sysinfo_sensor(wmi_defs::SENSOR_CPU_FAN_RPM)
-                    .is_some_and(|v| v >= 0)
-                || self
-                    .read_wmi_sysinfo_sensor(wmi_defs::SENSOR_GPU_FAN_RPM)
-                    .is_some_and(|v| v >= 0);
-            if any_status_zero || telemetry_has_fans {
+            if any_status_zero {
                 mask = wmi_fallback::DEFAULT_TWO_FAN_MASK;
+            } else {
+                let telemetry_has_fans = self
+                    .baselines
+                    .last_valid_fans
+                    .as_ref()
+                    .is_some_and(|f| f.cpu_rpm.value.is_some() || f.gpu_rpm.value.is_some())
+                    || self
+                        .read_wmi_sysinfo_sensor(wmi_defs::SENSOR_CPU_FAN_RPM)
+                        .is_some_and(|v| v >= 0)
+                    || self
+                        .read_wmi_sysinfo_sensor(wmi_defs::SENSOR_GPU_FAN_RPM)
+                        .is_some_and(|v| v >= 0);
+                if telemetry_has_fans {
+                    mask = wmi_fallback::DEFAULT_TWO_FAN_MASK;
+                }
             }
         }
         self.wmi_fan_present_mask = Some(mask);
@@ -11365,6 +11373,7 @@ mod wmi_fan_fallback_runtime_tests {
 
     struct ScriptedFanWmiSession {
         present_slots: u32,
+        status_zero_when_absent: bool,
         fail_speed_on_call: Option<usize>,
         speed_call_count: usize,
         calls: RecordedWmiCalls,
@@ -11376,6 +11385,7 @@ mod wmi_fan_fallback_runtime_tests {
             (
                 Self {
                     present_slots,
+                    status_zero_when_absent: false,
                     fail_speed_on_call: None,
                     speed_call_count: 0,
                     calls: Arc::clone(&calls),
@@ -11425,6 +11435,8 @@ mod wmi_fan_fallback_runtime_tests {
                         && (self.present_slots & (1u32 << slot)) != 0
                     {
                         1u64 << (8 + 2 * slot)
+                    } else if self.status_zero_when_absent {
+                        0u64
                     } else {
                         1u64
                     };
@@ -11593,7 +11605,8 @@ mod wmi_fan_fallback_runtime_tests {
 
     #[test]
     fn legacy_status_zero_mode_zero_fan_behavior_falls_back_to_two_fan_mask() {
-        let (session, calls) = ScriptedFanWmiSession::new(0);
+        let (mut session, calls) = ScriptedFanWmiSession::new(0);
+        session.status_zero_when_absent = true;
         let mut backend = make_backend("Predator PH315-52", Box::new(session));
         assert!(backend.fan_profile().is_none());
 
