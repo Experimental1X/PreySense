@@ -1815,7 +1815,7 @@ impl HwViewSurface for GamesLibraryView {
         // Toolbar card: Search | Sort | Import | Add Game
         let l = self.layout(bounds);
         let toolbar = l.toolbar;
-        canvas.fill_rounded_rect(toolbar, RadiiTokens::CARD, theme.card_bg)?;
+        preysense_ui::controls::draw_card_surface(canvas, toolbar, theme)?;
         ctx.draw_game_search(&self.search_box, canvas, l.search)?;
         let sort_rect = l.sort;
         let selected = SORTS

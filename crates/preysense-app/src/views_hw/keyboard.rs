@@ -6529,7 +6529,7 @@ impl HwViewSurface for KeyboardLightingView {
                         canvas.push_clip(vp.rect);
                     }
                     let body_res = (|| -> Result<(), RenderError> {
-                        canvas.fill_rounded_rect(layout.deck, RadiiTokens::CARD, theme.card_bg)?;
+                        preysense_ui::controls::draw_card_surface(canvas, layout.deck, theme)?;
 
                         // Header bar matching C# KeyboardWindow: icon + effect + topology badge | Paint / Erase toggles.
                         let icon_rect = DipRect::new(
@@ -6664,7 +6664,7 @@ impl HwViewSurface for KeyboardLightingView {
                             .draw(canvas, layout.canvas_rect, theme, loc)?;
 
                         let left_card = layout.left_card;
-                        canvas.fill_rounded_rect(left_card, RadiiTokens::CARD, theme.card_bg)?;
+                        preysense_ui::controls::draw_card_surface(canvas, left_card, theme)?;
                         let mut effect_dd = SettingDropdownRow {
                             title: ctx.tr(StringKey::Effect).to_string(),
                             state_text: effect_label.to_string(),
@@ -7085,7 +7085,7 @@ impl HwViewSurface for KeyboardLightingView {
                 }
                 LightingWorkspaceTab::EffectGallery => {
                     let gl = self.gallery_layout(bounds, y, ctx);
-                    canvas.fill_rounded_rect(gl.card, RadiiTokens::CARD, theme.card_bg)?;
+                    preysense_ui::controls::draw_card_surface(canvas, gl.card, theme)?;
 
                     // Row 0: Full-width SearchBox with inline clear button.
                     self.gallery_search.draw_with_placeholder(
@@ -7457,7 +7457,7 @@ impl HwViewSurface for KeyboardLightingView {
                     }
                     let body_res = (|| -> Result<(), RenderError> {
                         // (1) Document toolbar card (Document selector, + New, ...)
-                        canvas.fill_rounded_rect(al.doc_card, RadiiTokens::CARD, theme.card_bg)?;
+                        preysense_ui::controls::draw_card_surface(canvas, al.doc_card, theme)?;
                         if self.anim_rename_index.is_some() {
                             self.anim_rename_box
                                 .draw(canvas, al.doc_combo, theme, loc)?;
@@ -8157,7 +8157,7 @@ impl HwViewSurface for KeyboardLightingView {
             }
             let body_res = (|| -> Result<(), RenderError> {
                 let preview_card = sec_layout.preview_card;
-                canvas.fill_rounded_rect(preview_card, RadiiTokens::CARD, theme.card_bg)?;
+                preysense_ui::controls::draw_card_surface(canvas, preview_card, theme)?;
 
                 let device_title = self.resolved_device_tab_label(self.editor.device_tab, ctx);
                 let header_icon_rect = DipRect::new(
@@ -8253,7 +8253,7 @@ impl HwViewSurface for KeyboardLightingView {
                 draw_res?;
 
                 let card = sec_layout.controls_card;
-                canvas.fill_rounded_rect(card, RadiiTokens::CARD, theme.card_bg)?;
+                preysense_ui::controls::draw_card_surface(canvas, card, theme)?;
                 canvas.draw_text(
                     device_title,
                     DipRect::new(card.x + pad, card.y + pad, card.width - pad * 2.0, 22.0),
@@ -8377,7 +8377,7 @@ impl HwViewSurface for KeyboardLightingView {
                     )?;
                 }
                 if let (Some(card), Some(wr)) = (sec_layout.color_card, sec_layout.wheel) {
-                    canvas.fill_rounded_rect(card, RadiiTokens::CARD, theme.card_bg)?;
+                    preysense_ui::controls::draw_card_surface(canvas, card, theme)?;
                     self.secondary_wheel.draw(canvas, wr, theme)?;
                     if let Some((origin, width)) = sec_layout.swatch_area() {
                         self.draw_color_inputs(canvas, ctx, origin, width, &self.secondary_wheel)?;

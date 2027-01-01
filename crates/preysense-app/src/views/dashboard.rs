@@ -109,6 +109,8 @@ const FAN_MODE_MAX_ID: &str = "Dashboard.Fan.Max";
 const FAN_MODE_CUSTOM_ID: &str = "Dashboard.Fan.Custom";
 const FAN_CPU_SLIDER_ID: &str = "Dashboard.Fan.CpuBoost";
 const FAN_GPU_SLIDER_ID: &str = "Dashboard.Fan.GpuBoost";
+const COOLBOOST_SW_ID: &str = "Dashboard.Fan.CoolBoost";
+const BATTERY_LIMIT_SW_ID: &str = "Dashboard.BatteryChargeLimit";
 const MONITOR_TAB_TELEMETRY_ID: &str = "Monitor.TabTelemetry";
 const MONITOR_TAB_OVERLAY_ID: &str = "Monitor.TabOverlay";
 const MONITOR_OVERLAY_TOGGLE_ID: &str = "Monitor.OverlayToggle";
@@ -123,6 +125,8 @@ const TRACK_GPU_INDICATOR: u64 = 0x1002;
 const DASHBOARD_POPUP_NODE_BASE: u64 = 0x1010;
 const NODE_CPU_SLIDER: u64 = 0x10A1;
 const NODE_GPU_SLIDER: u64 = 0x10A2;
+const NODE_COOLBOOST_SW: u64 = 0x10A3;
+const NODE_BATTERY_LIMIT_SW: u64 = 0x10A4;
 const POPUP_KEY_REFRESH: usize = 0;
 const POPUP_KEY_DISPLAY: usize = 1;
 
@@ -154,8 +158,9 @@ fn v5_control_theme(base: &ThemeTokens, accent: Rgba) -> ThemeTokens {
     t.accent = accent;
     t.accent_subtle = accent.with_alpha(40);
     t.accent_muted = accent.with_alpha(120);
+    t.text_on_accent = Rgba::WHITE;
     t.control_focused_border = accent;
-    t.control_active = accent.with_alpha(38);
+    t.control_active = accent;
     t.control_selected = V5_CARD_ELEVATED;
     t.control_selected_border = accent;
     t.button_main = V5_TILE_BG;
@@ -222,6 +227,10 @@ pub struct DashboardSnapshot {
     pub cpu_boost_percent: u8,
     pub gpu_boost_percent: u8,
     pub fan_controls_enabled: bool,
+    pub coolboost_supported: bool,
+    pub coolboost_enabled: bool,
+    pub battery_charge_limit_available: bool,
+    pub battery_charge_limit_enabled: bool,
     pub ram_used_gb: Option<f64>,
     pub ram_total_gb: Option<f64>,
     pub ram_percent: Option<u8>,
@@ -263,6 +272,10 @@ impl Default for DashboardSnapshot {
             cpu_boost_percent: 50,
             gpu_boost_percent: 50,
             fan_controls_enabled: true,
+            coolboost_supported: false,
+            coolboost_enabled: false,
+            battery_charge_limit_available: false,
+            battery_charge_limit_enabled: false,
             ram_used_gb: None,
             ram_total_gb: None,
             ram_percent: None,
@@ -407,6 +420,7 @@ struct DashboardLayout {
     cpu_slider_track: DipRect,
     gpu_slider_header: DipRect,
     gpu_slider_track: DipRect,
+    coolboost_rect: Option<DipRect>,
 
     // GPU Mode + Display row (Home tab)
     gpu_card: Option<DipRect>,
@@ -420,6 +434,7 @@ struct DashboardLayout {
 
     // Battery bar (Home tab)
     battery_rect: Option<DipRect>,
+    battery_charge_limit_rect: Option<DipRect>,
 
     // Monitoring tab
     monitor_header: Option<DipRect>,
@@ -564,6 +579,8 @@ impl DashboardView {
 
         let mut tuning = TuningWorkspace::new();
         tuning.embedded = true;
+        tuning.tuning.fan_controls_first = true;
+        tuning.fans.inline_coolboost_enabled = true;
         let mut keyboard = KeyboardLightingView::new(4, true);
         keyboard.embedded = true;
         let mut games = GamesLibraryView::new();
@@ -812,6 +829,10 @@ impl DashboardView {
     pub fn set_snapshot(&mut self, snapshot: DashboardSnapshot) {
         let mode_changed = snapshot.active_mode != self.last_mode;
         let gpu_changed = snapshot.active_gpu_tile != self.last_gpu_tile;
+        let prev_coolboost = self.snapshot.coolboost_enabled;
+        let next_coolboost = snapshot.coolboost_enabled;
+        let prev_limit = self.snapshot.battery_charge_limit_enabled;
+        let next_limit = snapshot.battery_charge_limit_enabled;
         if mode_changed {
             self.last_mode = snapshot.active_mode;
         }
@@ -826,6 +847,18 @@ impl DashboardView {
                 .set_value_from_code(f64::from(self.snapshot.gpu_boost_percent));
         }
         let now = Instant::now();
+        if prev_coolboost != next_coolboost {
+            self.motion.trigger_switch_progress(
+                NODE_COOLBOOST_SW,
+                prev_coolboost,
+                next_coolboost,
+                now,
+            );
+        }
+        if prev_limit != next_limit {
+            self.motion
+                .trigger_switch_progress(NODE_BATTERY_LIMIT_SW, prev_limit, next_limit, now);
+        }
         self.record_monitoring_sample(now, false);
         self.sync_odometer(now);
         if let Some((_, target_x)) = self
@@ -1215,6 +1248,7 @@ impl DashboardView {
             cpu_slider_track: DipRect::ZERO,
             gpu_slider_header: DipRect::ZERO,
             gpu_slider_track: DipRect::ZERO,
+            coolboost_rect: None,
             gpu_card: None,
             gpu_header: DipRect::ZERO,
             gpu_rects: Vec::new(),
@@ -1224,6 +1258,7 @@ impl DashboardView {
             auto_refresh_rect: None,
             refresh_combo_rect: DipRect::ZERO,
             battery_rect: None,
+            battery_charge_limit_rect: None,
             monitor_header: None,
             monitor_tab_telemetry: None,
             monitor_tab_overlay: None,
@@ -1442,7 +1477,11 @@ impl DashboardView {
         // 2. Telemetry Radial Gauges (left) + Quick Fan Control (right)
         let left_w = ((body_w - gap) * 0.57).round();
         let right_w = (body_w - gap - left_w).max(200.0);
-        let mid_h = 248.0;
+        let mid_h = if self.snapshot.coolboost_supported {
+            258.0
+        } else {
+            248.0
+        };
         let telemetry_card = DipRect::new(body_x, offset_y + ry, left_w, mid_h);
         let telemetry_header = DipRect::new(
             telemetry_card.x + 14.0,
@@ -1507,7 +1546,7 @@ impl DashboardView {
                 ),
             ),
         ];
-        let s1_y = f_toggle_y + 34.0 + 14.0;
+        let s1_y = f_toggle_y + 34.0 + 10.0;
         let cpu_slider_header = DipRect::new(fan_card.x + 14.0, s1_y, fan_inner_w, 20.0);
         let cpu_slider_track = DipRect::new(
             fan_card.x + 14.0,
@@ -1517,7 +1556,7 @@ impl DashboardView {
         );
         let gpu_slider_header = DipRect::new(
             fan_card.x + 14.0,
-            cpu_slider_track.bottom() + 8.0,
+            cpu_slider_track.bottom() + 4.0,
             fan_inner_w,
             20.0,
         );
@@ -1527,6 +1566,16 @@ impl DashboardView {
             fan_inner_w,
             SpacingTokens::SLIDER_HIT_TARGET,
         );
+        let coolboost_rect = if self.snapshot.coolboost_supported {
+            Some(DipRect::new(
+                fan_card.x + 14.0,
+                fan_card.bottom() - 34.0,
+                fan_inner_w,
+                24.0,
+            ))
+        } else {
+            None
+        };
         ry += mid_h + gap;
 
         // 3. System Controls Row: GPU Mode (left) + Display (right)
@@ -1593,6 +1642,18 @@ impl DashboardView {
         // 4. Battery Status Bar
         let batt_h = 68.0;
         let battery_rect = DipRect::new(body_x, offset_y + ry, body_w, batt_h);
+        let battery_charge_limit_rect = if self.snapshot.battery_charge_limit_available {
+            let toggle_w = 216.0_f32.min((body_w - 420.0).max(150.0));
+            let toggle_x = (battery_rect.x + 205.0).min(battery_rect.right() - 235.0 - toggle_w);
+            Some(DipRect::new(
+                toggle_x.max(battery_rect.x + 175.0),
+                battery_rect.y + 11.0,
+                toggle_w,
+                26.0,
+            ))
+        } else {
+            None
+        };
         ry += batt_h + 12.0;
 
         {
@@ -1745,7 +1806,26 @@ impl DashboardView {
         )
         .with_align(TextAlign::Leading, VerticalAlign::Center)
         .with_ellipsis(true);
-        let tag_reserve = if right_tag.is_some() { 118.0 } else { 0.0 };
+        let tag = right_tag.filter(|s| !s.trim().is_empty());
+        let tag_fmt = TextFormatKey::new(
+            TypographyTokens::FONT_FAMILY,
+            10.5,
+            TextWeight::SemiBold,
+            ctx.locale.code(),
+        )
+        .with_align(TextAlign::Center, VerticalAlign::Center)
+        .with_ellipsis(true);
+        let tag_w = if let Some(t) = tag {
+            let max_w = (rect.width - 84.0).max(64.0);
+            let measured = canvas
+                .text_cache_mut()
+                .measure_text(t, &tag_fmt, max_w, 20.0, None)?
+                .width;
+            (measured + 18.0).clamp(64.0, max_w)
+        } else {
+            0.0
+        };
+        let tag_reserve = if tag_w > 0.0 { tag_w + 8.0 } else { 0.0 };
         canvas.draw_text(
             title,
             DipRect::new(
@@ -1758,24 +1838,16 @@ impl DashboardView {
             V5_TEXT_PRIMARY,
             None,
         )?;
-        if let Some(tag) = right_tag.filter(|s| !s.trim().is_empty()) {
-            let tag_rect = DipRect::new(rect.right() - 114.0, rect.center_y() - 10.0, 114.0, 20.0);
+        if let Some(t) = tag {
+            let tag_rect = DipRect::new(rect.right() - tag_w, rect.center_y() - 10.0, tag_w, 20.0);
             canvas.fill_rounded_rect(tag_rect, 4.0, V5_CARD_ELEVATED)?;
             canvas.stroke_rounded_rect(tag_rect, 4.0, V5_BORDER, 1.0)?;
-            let tag_fmt = TextFormatKey::new(
-                TypographyTokens::FONT_FAMILY,
-                10.5,
-                TextWeight::SemiBold,
-                ctx.locale.code(),
-            )
-            .with_align(TextAlign::Center, VerticalAlign::Center)
-            .with_ellipsis(true);
             canvas.draw_text(
-                tag,
+                t,
                 DipRect::new(
                     tag_rect.x + 6.0,
                     tag_rect.y,
-                    tag_rect.width - 12.0,
+                    (tag_rect.width - 12.0).max(0.0),
                     tag_rect.height,
                 ),
                 &tag_fmt,
@@ -2297,13 +2369,35 @@ impl DashboardView {
                 hint,
                 DipRect::new(
                     layout.cpu_slider_header.x,
-                    cpu_box.bottom() + 14.0,
+                    cpu_box.bottom() + 8.0,
                     summary_w,
                     20.0,
                 ),
                 &hint_fmt,
                 V5_TEXT_MUTED,
                 None,
+            )?;
+        }
+        if let Some(cb_rect) = layout.coolboost_rect {
+            SettingSwitchRow {
+                title: ctx.tr(StringKey::CoolBoost).to_string(),
+                icon_key: None,
+                warning_tooltip: None,
+                switch: RectangularSwitch {
+                    checked: self.snapshot.coolboost_enabled,
+                    on_text: None,
+                    off_text: None,
+                    state: self.state_for(COOLBOOST_SW_ID, self.snapshot.fan_controls_enabled),
+                    automation_id: COOLBOOST_SW_ID.to_string(),
+                },
+            }
+            .draw_with_motion(
+                canvas,
+                cb_rect,
+                v5_theme,
+                ctx.locale.code(),
+                &self.motion,
+                NODE_COOLBOOST_SW,
             )?;
         }
         Ok(())
@@ -3076,6 +3170,17 @@ impl NativeView for DashboardView {
                 ));
                 next_id += 1;
             }
+            if let Some(cb_rect) = layout.coolboost_rect {
+                frame.controls.push(ControlRecord::toggle(
+                    next_id,
+                    COOLBOOST_SW_ID,
+                    ctx.tr(StringKey::CoolBoost),
+                    cb_rect,
+                    self.snapshot.coolboost_enabled,
+                    self.snapshot.fan_controls_enabled,
+                ));
+                next_id += 1;
+            }
         }
 
         if self.active_tab == DashboardRailTab::Settings
@@ -3221,6 +3326,18 @@ impl NativeView for DashboardView {
                 true,
             ));
             next_id += 1;
+
+            if let Some(limit_rect) = layout.battery_charge_limit_rect {
+                frame.controls.push(ControlRecord::toggle(
+                    next_id,
+                    BATTERY_LIMIT_SW_ID,
+                    "80% Charge Limit",
+                    limit_rect,
+                    self.snapshot.battery_charge_limit_enabled,
+                    true,
+                ));
+                next_id += 1;
+            }
         }
 
         frame.clip_content_controls(layout.scroll_viewport);
@@ -4118,6 +4235,30 @@ impl NativeView for DashboardView {
                 6,
                 now,
             )?;
+            if let Some(limit_rect) = layout.battery_charge_limit_rect {
+                let limit_theme =
+                    v5_control_theme(&ctx.theme, mode_accent(self.snapshot.active_mode));
+                SettingSwitchRow {
+                    title: "80% Charge Limit".to_string(),
+                    icon_key: None,
+                    warning_tooltip: None,
+                    switch: RectangularSwitch {
+                        checked: self.snapshot.battery_charge_limit_enabled,
+                        on_text: None,
+                        off_text: None,
+                        state: self.state_for(BATTERY_LIMIT_SW_ID, true),
+                        automation_id: BATTERY_LIMIT_SW_ID.to_string(),
+                    },
+                }
+                .draw_with_motion(
+                    canvas,
+                    limit_rect,
+                    &limit_theme,
+                    ctx.locale.code(),
+                    &self.motion,
+                    NODE_BATTERY_LIMIT_SW,
+                )?;
+            }
 
             let meter_rect = DipRect::new(
                 br.x + 14.0,
@@ -4637,6 +4778,24 @@ impl NativeView for DashboardView {
         }
         if id == FAN_MODE_CUSTOM_ID {
             return vec![ViewAction::SetFanControlMode(FanControlMode::Custom)];
+        }
+        if id == COOLBOOST_SW_ID {
+            let prev = self.snapshot.coolboost_enabled;
+            let next = !prev;
+            self.snapshot.coolboost_enabled = next;
+            self.motion
+                .trigger_switch_progress(NODE_COOLBOOST_SW, prev, next, Instant::now());
+            return vec![ViewAction::Hw(crate::views_hw::HwViewAction::SetCoolBoost(
+                next,
+            ))];
+        }
+        if id == BATTERY_LIMIT_SW_ID {
+            let prev = self.snapshot.battery_charge_limit_enabled;
+            let next = !prev;
+            self.snapshot.battery_charge_limit_enabled = next;
+            self.motion
+                .trigger_switch_progress(NODE_BATTERY_LIMIT_SW, prev, next, Instant::now());
+            return vec![ViewAction::SetBatteryChargeLimit(next)];
         }
         if id == ids::BATTERY_DETAILS {
             return vec![ViewAction::OpenWindow(WindowSurfaceId::Battery)];
@@ -5518,5 +5677,53 @@ mod tests {
             view.handle_pointer_up(pill_pt, MouseButton::Left, &ctx),
             vec![ViewAction::OpenWindow(WindowSurfaceId::Battery)]
         );
+    }
+
+    #[test]
+    fn home_coolboost_and_battery_charge_limit_toggles_and_v5_theme_contrast() {
+        let ctx = ViewContext::new(
+            WindowSurfaceId::Dashboard,
+            ThemeTokens::default(),
+            Locale::EnUs,
+        );
+        let mut view = DashboardView::new(DashboardSnapshot {
+            coolboost_supported: true,
+            coolboost_enabled: false,
+            battery_charge_limit_available: true,
+            battery_charge_limit_enabled: false,
+            battery_percent: Some(80),
+            ..Default::default()
+        });
+        let frame = view.build_frame(&ctx, 900.0);
+
+        let cb_rect = frame.find_control(COOLBOOST_SW_ID).unwrap().rect;
+        let cb_pt = DipPoint::new(cb_rect.center_x(), cb_rect.center_y());
+        let _ = view.handle_pointer_down(cb_pt, MouseButton::Left, &ctx);
+        assert_eq!(
+            view.handle_pointer_up(cb_pt, MouseButton::Left, &ctx),
+            vec![ViewAction::Hw(crate::views_hw::HwViewAction::SetCoolBoost(
+                true
+            ))]
+        );
+
+        let lim_rect = frame.find_control(BATTERY_LIMIT_SW_ID).unwrap().rect;
+        let lim_pt = DipPoint::new(lim_rect.center_x(), lim_rect.center_y());
+        let _ = view.handle_pointer_down(lim_pt, MouseButton::Left, &ctx);
+        assert_eq!(
+            view.handle_pointer_up(lim_pt, MouseButton::Left, &ctx),
+            vec![ViewAction::SetBatteryChargeLimit(true)]
+        );
+
+        for mode in [
+            PowerMode::Eco,
+            PowerMode::Balanced,
+            PowerMode::Performance,
+            PowerMode::Turbo,
+        ] {
+            let accent = mode_accent(mode);
+            let t = v5_control_theme(&ctx.theme, accent);
+            assert_eq!(t.control_active, accent);
+            assert_eq!(t.text_on_accent, Rgba::WHITE);
+        }
     }
 }

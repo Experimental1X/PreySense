@@ -41,8 +41,8 @@ use crate::window_specs::WindowSurfaceId;
 
 use super::common::{
     EditorViewport, HwViewAction, HwViewContext, HwViewSurface, draw_localized_title_bar,
-    draw_section_heading, draw_separator, finish_uia_root, power_mode_label,
-    power_mode_to_index, push_close_button_uia, push_uia_node, standard_content_rect,
+    draw_section_heading, draw_separator, finish_uia_root, power_mode_label, power_mode_to_index,
+    push_close_button_uia, push_uia_node, standard_content_rect,
 };
 
 use preysense_driver::msr::{INFINITE_TAU_SLIDER_VALUE, TAU_SLIDER_STEPS};
@@ -143,6 +143,35 @@ impl DropdownPopup {
                 0.0,
             ),
         }
+    }
+    pub(super) fn with_items_and_scroll(
+        anchor: DipRect,
+        clip: DipRect,
+        items: &[String],
+        scroll_y: f32,
+    ) -> Self {
+        let max_width = (clip.width - 12.0).max(anchor.width);
+        let width =
+            preysense_ui::controls::DropdownPopup::estimate_width(items, anchor.width, max_width);
+        Self {
+            inner: preysense_ui::controls::DropdownPopup::compute(
+                anchor,
+                clip,
+                SpacingTokens::TITLE_BAR_HEIGHT,
+                width,
+                items.len(),
+                scroll_y,
+            ),
+        }
+    }
+    pub(super) fn rect(&self) -> DipRect {
+        self.inner.rect
+    }
+    pub(super) fn max_scroll(&self) -> f32 {
+        self.inner.max_scroll()
+    }
+    pub(super) fn item_height(&self) -> f32 {
+        self.inner.item_height
     }
     #[cfg(test)]
     fn item(&self, index: usize) -> DipRect {
@@ -383,8 +412,11 @@ pub struct ModeSettingsView {
     pub coolboost_enabled: bool,
 
     pub verification_text: Option<String>,
+    /// Places embedded Fan Control above Windows/CPU/GPU tuning cards (used in V5 Scenario).
+    pub fan_controls_first: bool,
     boost_open: bool,
     last_popup_boost: bool,
+    popup_scroll: f32,
     pressed: Option<TuningHit>,
     hover: Option<TuningHit>,
     tooltip_motion: TooltipMotionState,
@@ -535,8 +567,10 @@ impl ModeSettingsView {
             supports_coolboost: false,
             coolboost_enabled: false,
             verification_text: None,
+            fan_controls_first: false,
             boost_open: false,
             last_popup_boost: false,
+            popup_scroll: 0.0,
             pressed: None,
             hover: None,
             tooltip_motion: TooltipMotionState::new(NODE_TUNING_TOOLTIP),
@@ -1238,6 +1272,11 @@ impl ModeSettingsView {
         let pad = SpacingTokens::CARD_PADDING;
         let mode_card = card(if self.embedded { 0.0 } else { 54.0 });
         let mode = mode_card.inset(preysense_ui::dpi::Thickness::uniform(pad));
+        let fan_controls = if self.fan_controls_first {
+            card(self.fan_height.get())
+        } else {
+            DipRect::ZERO
+        };
         let windows_card = card(self.windows_power_mode_card_height_for(true));
         let windows = card_row(windows_card, pad, 24.0);
         let windows_choices = card_row(windows_card, pad + 36.0, 38.0);
@@ -1260,7 +1299,11 @@ impl ModeSettingsView {
         let policy = card_row(cpu, policy_y, header_h);
         let gpu_card = card(self.gpu_card_height_for(true));
         let gpu = card_row(gpu_card, pad, header_h);
-        let fan_controls = card(self.fan_height.get());
+        let fan_controls = if self.fan_controls_first {
+            fan_controls
+        } else {
+            card(self.fan_height.get())
+        };
         let settings = card(self.global_tuning_card_height_for(true));
         let heading = DipRect::new(settings.x, settings.y, settings.width, 44.0);
         let mut cur_y = 44.0;
@@ -1338,21 +1381,32 @@ impl ModeSettingsView {
         self.boost_open || self.mode_dropdown.popup_open
     }
 
-    fn popup(&self, l: &TuningLayout) -> Option<DropdownPopup> {
-        let (anchor, count) = if self.mode_dropdown.popup_open {
+    fn popup(&self, l: &TuningLayout, ctx: &HwViewContext) -> Option<DropdownPopup> {
+        let (anchor, items): (DipRect, Vec<String>) = if self.mode_dropdown.popup_open {
             (
                 combo_rect(l.mode, self.mode_dropdown.min_dropdown_width),
-                self.available_modes.len(),
+                self.available_modes
+                    .iter()
+                    .map(|&mode| power_mode_label(mode, ctx).to_string())
+                    .collect(),
             )
         } else if self.boost_open && self.cpu_boost_supported && self.apply_cpu_boost {
             (
                 combo_rect(l.boost_mode, Self::BOOST_WIDTH),
-                super::common::CPU_BOOST_MODE_KEYS.len(),
+                super::common::CPU_BOOST_MODE_KEYS
+                    .iter()
+                    .map(|&key| ctx.tr(key).to_string())
+                    .collect(),
             )
         } else {
             return None;
         };
-        Some(DropdownPopup::new(anchor, l.viewport.rect, count))
+        Some(DropdownPopup::with_items_and_scroll(
+            anchor,
+            l.viewport.rect,
+            &items,
+            self.popup_scroll,
+        ))
     }
 
     fn dismiss_popup(&mut self) -> bool {
@@ -1369,6 +1423,7 @@ impl ModeSettingsView {
         }
         self.mode_dropdown.popup_open = false;
         self.boost_open = false;
+        self.popup_scroll = 0.0;
         self.hover = None;
         mode_was || boost_was
     }
@@ -1376,7 +1431,7 @@ impl ModeSettingsView {
     fn hit(&self, pt: DipPoint, l: &TuningLayout, ctx: &HwViewContext) -> Option<TuningHit> {
         use TuningHit::*;
         let enabled = self.hardware_tuning_enabled && ctx.can_write_hardware;
-        if let Some(popup) = self.popup(l) {
+        if let Some(popup) = self.popup(l, ctx) {
             return popup.hit(pt).filter(|_| enabled).map(Item);
         }
         if let Some(game) = &self.game {
@@ -1451,8 +1506,7 @@ impl ModeSettingsView {
         }
         let policy_blocked = self.intel_epo_blocking;
         let settings_vis = !self.embedded && self.game.is_none() && self.tuning_settings_expanded;
-        let thermal = self.thermal_limit_supported
-            && self.thermal_limit_editor.can_set();
+        let thermal = self.thermal_limit_supported && self.thermal_limit_editor.can_set();
         for (visible, row, target) in [
             (self.windows_power_mode_supported, l.windows, Windows),
             (self.cpu_boost_supported, l.boost, Boost),
@@ -1500,6 +1554,7 @@ impl ModeSettingsView {
                     self.motion.trigger_popup_open(NODE_BOOST_POPUP, false, now);
                 }
                 self.boost_open = false;
+                self.popup_scroll = 0.0;
                 self.last_popup_boost = false;
                 self.mode_dropdown.popup_open = true;
                 self.motion.trigger_popup_open(NODE_MODE_POPUP, true, now);
@@ -1509,6 +1564,7 @@ impl ModeSettingsView {
                     self.motion.trigger_popup_open(NODE_MODE_POPUP, false, now);
                 }
                 self.mode_dropdown.popup_open = false;
+                self.popup_scroll = 0.0;
                 self.last_popup_boost = true;
                 self.boost_open = true;
                 self.motion.trigger_popup_open(NODE_BOOST_POPUP, true, now);
@@ -1617,8 +1673,7 @@ impl ModeSettingsView {
                 self.coolboost_enabled = next;
                 self.motion
                     .trigger_switch_progress(NODE_TUNING_COOLBOOST_SW, prev, next, now);
-                self.pending_actions
-                    .push(HwViewAction::SetCoolBoost(next));
+                self.pending_actions.push(HwViewAction::SetCoolBoost(next));
             }
             Footer(0) => self.click_reset(),
             Footer(1) => self.click_save(),
@@ -1630,9 +1685,7 @@ impl ModeSettingsView {
     fn slider_enabled(&self, id: TuningSlider) -> bool {
         use TuningSlider::*;
         let cpu = self.cpu_limits_supported && self.apply_cpu_limits;
-        let policy = self.cpu_policy_supported
-            && self.apply_cpu_policy
-            && !self.intel_epo_blocking;
+        let policy = self.cpu_policy_supported && self.apply_cpu_policy && !self.intel_epo_blocking;
         match id {
             Pl1 => cpu && !self.pl1_row.slider.state.disabled,
             Pl2 => cpu && !self.pl2_row.slider.state.disabled,
@@ -2174,12 +2227,23 @@ impl HwViewSurface for ModeSettingsView {
         pt: DipPoint,
         delta: f32,
         bounds: DipRect,
-        _ctx: &HwViewContext,
+        ctx: &HwViewContext,
     ) -> bool {
         if self.pressed.is_some() {
             return false;
         }
-        if self.dismiss_popup() {
+        let l = self.layout(bounds);
+        if let Some(popup) = self.popup(&l, ctx) {
+            if popup.rect().contains(pt) {
+                let max = popup.max_scroll();
+                if max > 0.5 {
+                    let next =
+                        (self.popup_scroll - delta * popup.item_height() * 2.0).clamp(0.0, max);
+                    self.popup_scroll = next;
+                }
+                return true;
+            }
+            self.dismiss_popup();
             return true;
         }
         self.viewport(bounds).wheel(pt, delta, &mut self.scroll_y)
@@ -2253,7 +2317,7 @@ impl HwViewSurface for ModeSettingsView {
                 None,
             );
             if self.mode_dropdown.popup_open
-                && let Some(popup) = self.popup(&l)
+                && let Some(popup) = self.popup(&l, ctx)
             {
                 let inner = popup.inner_rect();
                 for (i, &mode) in self.available_modes.iter().enumerate() {
@@ -2319,7 +2383,8 @@ impl HwViewSurface for ModeSettingsView {
             let boost_idx = self
                 .cpu_boost_mode
                 .unwrap_or(1)
-                .min((super::common::CPU_BOOST_MODE_KEYS.len() - 1) as u8) as usize;
+                .min((super::common::CPU_BOOST_MODE_KEYS.len() - 1) as u8)
+                as usize;
             let boost_val = ctx.tr(super::common::CPU_BOOST_MODE_KEYS[boost_idx]);
             push_uia_node(
                 store,
@@ -2343,7 +2408,7 @@ impl HwViewSurface for ModeSettingsView {
             );
             if self.boost_open
                 && self.apply_cpu_boost
-                && let Some(popup) = self.popup(&l)
+                && let Some(popup) = self.popup(&l, ctx)
             {
                 let inner = popup.inner_rect();
                 for (i, &key) in super::common::CPU_BOOST_MODE_KEYS.iter().enumerate() {
@@ -2871,7 +2936,8 @@ impl HwViewSurface for ModeSettingsView {
                 None,
             );
         }
-        if !self.embedded && self.tuning_settings_expanded && !self.adapter_preset_watts.is_empty() {
+        if !self.embedded && self.tuning_settings_expanded && !self.adapter_preset_watts.is_empty()
+        {
             push_uia_node(
                 store,
                 root_id,
@@ -3060,7 +3126,7 @@ impl HwViewSurface for ModeSettingsView {
         if !self.embedded
             && let Some(dd) = mode_dd.as_ref()
         {
-            canvas.fill_rounded_rect(mode_card, RadiiTokens::CARD, theme.card_bg)?;
+            preysense_ui::controls::draw_card_surface(canvas, mode_card, theme)?;
             dd.draw_with_motion(
                 canvas,
                 l.mode,
@@ -3074,7 +3140,7 @@ impl HwViewSurface for ModeSettingsView {
         // Windows Power Mode card
         if self.windows_power_mode_supported {
             let wm_card = l.windows_card;
-            canvas.fill_rounded_rect(wm_card, RadiiTokens::CARD, theme.card_bg)?;
+            preysense_ui::controls::draw_card_surface(canvas, wm_card, theme)?;
             let wm_sw = SettingSwitchRow {
                 title: ctx
                     .tr(if self.game.is_some() {
@@ -3139,7 +3205,7 @@ impl HwViewSurface for ModeSettingsView {
 
         // Unified CPU card (Boost / Power Limits / Frequency & Scheduling)
         let cpu_card = l.cpu;
-        canvas.fill_rounded_rect(cpu_card, RadiiTokens::CARD, theme.card_bg)?;
+        preysense_ui::controls::draw_card_surface(canvas, cpu_card, theme)?;
         let cpu_rw = cpu_card.width - pad * 2.0;
 
         let mut drew_cpu_section = false;
@@ -3186,7 +3252,8 @@ impl HwViewSurface for ModeSettingsView {
                     selected_index: self
                         .cpu_boost_mode
                         .unwrap_or(1)
-                        .min((super::common::CPU_BOOST_MODE_KEYS.len() - 1) as u8) as usize,
+                        .min((super::common::CPU_BOOST_MODE_KEYS.len() - 1) as u8)
+                        as usize,
                     min_dropdown_width: Self::BOOST_WIDTH,
                     popup_open: self.boost_open,
                     can_reset: false,
@@ -3262,14 +3329,7 @@ impl HwViewSurface for ModeSettingsView {
                     !enabled || !self.slider_enabled(TuningSlider::Pl1),
                 );
                 pl1.automation_id = "Tuning.SliderPl1".to_string();
-                draw_index_slider(
-                    canvas,
-                    ctx,
-                    &pl1,
-                    slider_header(track),
-                    track,
-                    &pl1_text,
-                )?;
+                draw_index_slider(canvas, ctx, &pl1, slider_header(track), track, &pl1_text)?;
 
                 let mut pl2 = self.pl2_row.slider.clone();
                 let (pl2_val, pl2_text) = self.effective_pl_display(true);
@@ -3286,14 +3346,7 @@ impl HwViewSurface for ModeSettingsView {
                     TuningHit::Slider(TuningSlider::Pl2),
                     !enabled || !self.slider_enabled(TuningSlider::Pl2),
                 );
-                draw_index_slider(
-                    canvas,
-                    ctx,
-                    &pl2,
-                    slider_header(track),
-                    track,
-                    &pl2_text,
-                )?;
+                draw_index_slider(canvas, ctx, &pl2, slider_header(track), track, &pl2_text)?;
 
                 let mut tau = self.tau_slider.clone();
                 tau.title = ctx.tr(StringKey::Turbo_Time_Limit_Tau).to_string();
@@ -3347,8 +3400,7 @@ impl HwViewSurface for ModeSettingsView {
                 .clamp(48.0, 148.0)
                 + 12.0;
             let sw_left = row.right() - sw_w;
-            let cur_pill =
-                DipRect::new(sw_left - 8.0 - cur_w, row.center_y() - 10.0, cur_w, 20.0);
+            let cur_pill = DipRect::new(sw_left - 8.0 - cur_w, row.center_y() - 10.0, cur_w, 20.0);
             let locked_chip = if !self.thermal_limit_editor.can_set() {
                 let locked_text = ctx.tr(StringKey::Diag_Locked);
                 let lw = canvas
@@ -3386,7 +3438,11 @@ impl HwViewSurface for ModeSettingsView {
                 true,
             )?;
             if let Some(chip) = locked_chip {
-                canvas.fill_rounded_rect(chip, RadiiTokens::TELEMETRY_PILL, theme.elevated_card_bg)?;
+                canvas.fill_rounded_rect(
+                    chip,
+                    RadiiTokens::TELEMETRY_PILL,
+                    theme.elevated_card_bg,
+                )?;
                 canvas.draw_text(
                     ctx.tr(StringKey::Diag_Locked),
                     chip,
@@ -3395,7 +3451,11 @@ impl HwViewSurface for ModeSettingsView {
                     None,
                 )?;
             }
-            canvas.fill_rounded_rect(cur_pill, RadiiTokens::TELEMETRY_PILL, theme.elevated_card_bg)?;
+            canvas.fill_rounded_rect(
+                cur_pill,
+                RadiiTokens::TELEMETRY_PILL,
+                theme.elevated_card_bg,
+            )?;
             canvas.draw_text(&cur_text, cur_pill, &badge_fmt, theme.text_primary, None)?;
             let sw = RectangularSwitch {
                 checked: prochot_ui.toggle_checked,
@@ -3422,11 +3482,8 @@ impl HwViewSurface for ModeSettingsView {
                     self.thermal_limit_editor.ui_state().details_expanded,
                     true,
                 );
-                let tx = CollapsibleSection::push_body_transition(
-                    canvas,
-                    l.thermal_clip,
-                    thermal_p,
-                );
+                let tx =
+                    CollapsibleSection::push_body_transition(canvas, l.thermal_clip, thermal_p);
                 let thermal_track = l.track(TuningSlider::Thermal);
                 let th_hdr = slider_header(thermal_track);
                 let hdr_val_fmt = TextFormatKey::new(
@@ -3534,7 +3591,7 @@ impl HwViewSurface for ModeSettingsView {
         // GPU Power Limit card
         if self.gpu_limits_supported {
             let gpu_card = l.gpu_card;
-            canvas.fill_rounded_rect(gpu_card, RadiiTokens::CARD, theme.card_bg)?;
+            preysense_ui::controls::draw_card_surface(canvas, gpu_card, theme)?;
             let gpu_sw = SettingSwitchRow {
                 title: ctx
                     .tr(if self.game.is_some() {
@@ -3582,7 +3639,7 @@ impl HwViewSurface for ModeSettingsView {
         if self.game.is_some() {
             self.draw_game_fans(canvas, global_card, ctx)?;
         } else if !self.embedded {
-            canvas.fill_rounded_rect(global_card, RadiiTokens::CARD, theme.card_bg)?;
+            preysense_ui::controls::draw_card_surface(canvas, global_card, theme)?;
             let grw = global_card.width - pad * 2.0;
             let settings_p =
                 self.reveal_for(NODE_SETTINGS_REVEAL, self.tuning_settings_expanded, true);
@@ -3775,7 +3832,7 @@ impl HwViewSurface for ModeSettingsView {
         }
 
         canvas.pop_clip();
-        let active_popup = self.popup(&l);
+        let active_popup = self.popup(&l, ctx);
         let is_open = active_popup.is_some();
         let draw_boost = if is_open {
             self.boost_open
@@ -3792,26 +3849,35 @@ impl HwViewSurface for ModeSettingsView {
             if popup_progress <= 0.001 {
                 return None;
             }
-            let (anchor, count) = if draw_boost && self.cpu_boost_supported && self.apply_cpu_boost
-            {
-                (
-                    combo_rect(l.boost_mode, Self::BOOST_WIDTH),
-                    super::common::CPU_BOOST_MODE_KEYS.len(),
-                )
-            } else if !draw_boost {
-                (
-                    combo_rect(l.mode, self.mode_dropdown.min_dropdown_width),
-                    self.available_modes.len(),
-                )
-            } else {
-                return None;
-            };
-            Some(DropdownPopup::new(anchor, l.viewport.rect, count))
+            let (anchor, items): (DipRect, Vec<String>) =
+                if draw_boost && self.cpu_boost_supported && self.apply_cpu_boost {
+                    (
+                        combo_rect(l.boost_mode, Self::BOOST_WIDTH),
+                        super::common::CPU_BOOST_MODE_KEYS
+                            .iter()
+                            .map(|&key| ctx.tr(key).to_string())
+                            .collect(),
+                    )
+                } else if !draw_boost {
+                    (
+                        combo_rect(l.mode, self.mode_dropdown.min_dropdown_width),
+                        self.available_modes
+                            .iter()
+                            .map(|&mode| power_mode_label(mode, ctx).to_string())
+                            .collect(),
+                    )
+                } else {
+                    return None;
+                };
+            Some(DropdownPopup::with_items_and_scroll(
+                anchor,
+                l.viewport.rect,
+                &items,
+                self.popup_scroll,
+            ))
         });
         if let Some(popup) = popup_geom {
-            let hover = if is_open
-                && let Some(TuningHit::Item(i)) = self.hover
-            {
+            let hover = if is_open && let Some(TuningHit::Item(i)) = self.hover {
                 Some(i)
             } else {
                 None
@@ -4815,7 +4881,11 @@ mod tests {
 
         // Left end is the base frequency, never Unlimited.
         let track = v.layout(bounds).track(TuningSlider::PCore);
-        click(&mut v, bounds, DipRect::new(track.x, track.y, 2.0, track.height));
+        click(
+            &mut v,
+            bounds,
+            DipRect::new(track.x, track.y, 2.0, track.height),
+        );
         assert_eq!(v.cpu_frequency_caps(), [Some(2700), None]);
 
         // Unlimited is explicit while Windows caps the E-cores; arrow/Home/End nav keys are disabled.
@@ -4943,5 +5013,46 @@ mod tests {
         assert!(v.motion.indicator_x(NODE_TUNING_WINDOWS_TABS).is_none());
         v.sync_windows_power_mode_selection(true, WindowsPowerModeChoice::Balanced);
         assert!(v.motion.indicator_x(NODE_TUNING_WINDOWS_TABS).is_none());
+    }
+
+    #[test]
+    fn scenario_fan_controls_first_and_boost_dropdown_scrolls_and_widens() {
+        let ctx = HwViewContext::default();
+        let mut v = ModeSettingsView::new();
+        v.embedded = true;
+        v.fan_controls_first = true;
+        v.windows_power_mode_supported = true;
+        v.cpu_boost_supported = true;
+        v.apply_cpu_boost = true;
+        v.fan_height.set(140.0);
+
+        let bounds = DipRect::new(0.0, 0.0, 900.0, 720.0);
+        let l = v.layout(bounds);
+        assert!(
+            l.fan_controls.y < l.windows_card.y && l.fan_controls.y < l.cpu.y,
+            "Fan controls must render at top of embedded Scenario before Windows/CPU tuning"
+        );
+
+        let boost_pt = DipPoint::new(
+            combo_rect(l.boost_mode, ModeSettingsView::BOOST_WIDTH).center_x(),
+            combo_rect(l.boost_mode, ModeSettingsView::BOOST_WIDTH).center_y(),
+        );
+        assert!(v.handle_pointer_down(boost_pt, MouseButton::Left, bounds, &ctx));
+        assert!(v.handle_pointer_up(boost_pt, MouseButton::Left, bounds, &ctx));
+        assert!(v.has_dropdown());
+
+        let popup = v.popup(&l, &ctx).expect("boost popup open");
+        assert!(
+            popup.rect().width > ModeSettingsView::BOOST_WIDTH,
+            "Boost popup width ({}) must expand beyond trigger width to fit Efficient Aggressive At Guaranteed",
+            popup.rect().width
+        );
+
+        // Mouse wheel over open popup consumes the event without dismissing or scrolling parent.
+        let initial_scroll = v.scroll_y;
+        let inside_pt = DipPoint::new(popup.rect().center_x(), popup.rect().center_y());
+        assert!(v.handle_mouse_wheel(inside_pt, -1.0, bounds, &ctx));
+        assert!(v.has_dropdown(), "wheel inside popup must not dismiss it");
+        assert_eq!(v.scroll_y, initial_scroll);
     }
 }

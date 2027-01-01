@@ -1538,7 +1538,7 @@ impl NativeView for DiagnosticsWindowView {
         .with_ellipsis(true);
 
         for exp in &l.expanders {
-            canvas.fill_rounded_rect(exp.card_rect, RadiiTokens::CARD, ctx.theme.card_bg)?;
+            preysense_ui::controls::draw_card_surface(canvas, exp.card_rect, &ctx.theme)?;
             let header_state = self.state_for(exp.automation_id, true);
             if header_state.pressed || header_state.hovered {
                 let highlight = if header_state.pressed {
@@ -1689,7 +1689,7 @@ impl NativeView for DiagnosticsWindowView {
         }
 
         // Logging card
-        canvas.fill_rounded_rect(l.logging_card, RadiiTokens::CARD, ctx.theme.card_bg)?;
+        preysense_ui::controls::draw_card_surface(canvas, l.logging_card, &ctx.theme)?;
         draw_section_header(
             canvas,
             DipRect::new(

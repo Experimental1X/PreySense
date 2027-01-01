@@ -34,9 +34,9 @@ pub use primitives::{
 };
 pub use settings::{
     CardSectionStack, CpuFrequencySliderRow, CpuPowerLimitSliderRow, DropdownPopup,
-    DropdownPopupState, RectangularSwitch, SettingActionRow,
-    SettingDropdownRow, SettingProgressIndicator, SettingSliderRow, SettingSwitchRow,
-    SettingValueRow, draw_dropdown_trigger,
+    DropdownPopupState, RectangularSwitch, SettingActionRow, SettingDropdownRow,
+    SettingProgressIndicator, SettingSliderRow, SettingSwitchRow, SettingValueRow,
+    draw_card_surface, draw_dropdown_trigger,
 };
 pub use tabs::{CompactModeTile, LabeledTabSwitcher, ModeTile, SegmentedTabs};
 

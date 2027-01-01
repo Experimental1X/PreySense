@@ -101,8 +101,7 @@ impl DropdownPopup {
         // and DOES fit above, flip upward so users never hit a clipped item or a nearly
         // full-height scrollbar. Otherwise stay below with internal scrolling when at least
         // 3 items fit.
-        let min_usable_below =
-            desired_h.min(Self::PAD * 2.0 + Self::DEFAULT_ITEM_HEIGHT * 3.0);
+        let min_usable_below = desired_h.min(Self::PAD * 2.0 + Self::DEFAULT_ITEM_HEIGHT * 3.0);
         let opens_above = (room_below < desired_h && room_above >= desired_h)
             || (room_below < desired_h
                 && room_below < min_usable_below
@@ -294,9 +293,18 @@ impl DropdownPopup {
             .with_ellipsis(true);
             // Apple macOS menu style: reserve the leading checkmark column only when the menu
             // represents a selectable choice (`selected.is_some()`). Action menus stay flush left.
-            let text_inset = if selected.is_some() { 26.0_f32 } else { 10.0_f32 };
+            let text_inset = if selected.is_some() {
+                26.0_f32
+            } else {
+                10.0_f32
+            };
             let visible = self.visible_rows();
-            for (i, item) in items.iter().enumerate().take(visible.end).skip(visible.start) {
+            for (i, item) in items
+                .iter()
+                .enumerate()
+                .take(visible.end)
+                .skip(visible.start)
+            {
                 let raw = self.row_rect(i);
                 let row = DipRect::new(raw.x, raw.y + 1.0, item_w, (raw.height - 2.0).max(1.0));
                 let is_hovered = hovered == Some(i);
@@ -304,11 +312,7 @@ impl DropdownPopup {
                 // Apple macOS menu style: only the hovered row gets a soft pill highlight;
                 // the active item is marked cleanly by a leading checkmark with aligned labels.
                 if is_hovered {
-                    canvas.fill_rounded_rect(
-                        row,
-                        6.0,
-                        alpha_scale(theme.popup_item_hover),
-                    )?;
+                    canvas.fill_rounded_rect(row, 6.0, alpha_scale(theme.popup_item_hover))?;
                 }
                 if is_selected {
                     let check_sz = 12.0_f32;
@@ -590,6 +594,12 @@ impl RectangularSwitch {
             theme.disabled_control
         } else if checked {
             theme.control_active
+        } else if is_v5_obsidian_theme(theme) {
+            if state.hovered {
+                Rgba::from_rgb(0x24, 0x2E, 0x45)
+            } else {
+                Rgba::from_rgb(0x1C, 0x24, 0x36)
+            }
         } else if state.hovered {
             theme.button_second
         } else {
@@ -625,7 +635,8 @@ impl RectangularSwitch {
         let sign = if visual.target >= 0.5 { 1.0 } else { -1.0 };
         let overshoot = ((visual.pos - visual.target) * sign).max(0.0);
         let impact_squash = (overshoot / 0.03).clamp(0.0, 1.0) * MAX_IMPACT_SQUASH;
-        let net_stretch = (vel_stretch.max(press_stretch) - impact_squash).clamp(-MAX_IMPACT_SQUASH, 0.38);
+        let net_stretch =
+            (vel_stretch.max(press_stretch) - impact_squash).clamp(-MAX_IMPACT_SQUASH, 0.38);
 
         let rx = r * (1.0 + net_stretch);
         let ry = (r * r) / rx;
@@ -740,7 +751,12 @@ impl RectangularSwitch {
         self.draw_inner_styled(canvas, rect, theme, locale, rest, track, true, false, None)
     }
 
-    pub fn target_popup_track_bg(&self, checked: bool, state: InteractionState, theme: &ThemeTokens) -> Rgba {
+    pub fn target_popup_track_bg(
+        &self,
+        checked: bool,
+        state: InteractionState,
+        theme: &ThemeTokens,
+    ) -> Rgba {
         if self.has_option_labels() && !state.disabled && !state.hovered {
             Self::popup_track_bg(theme)
         } else {
@@ -769,7 +785,12 @@ impl RectangularSwitch {
         motion: &MotionEngine,
         node_id: u64,
     ) -> Result<(), RenderError> {
-        let visual = motion.switch_visual(node_id, self.checked, self.state.pressed, self.state.disabled);
+        let visual = motion.switch_visual(
+            node_id,
+            self.checked,
+            self.state.pressed,
+            self.state.disabled,
+        );
         let progress = visual.pos.clamp(0.0, 1.0);
         let bg_override = visual.bg.or_else(|| {
             (self.has_option_labels() && !self.state.disabled && !self.state.hovered)
@@ -799,7 +820,12 @@ impl RectangularSwitch {
         motion: &MotionEngine,
         node_id: u64,
     ) -> Result<(), RenderError> {
-        let visual = motion.switch_visual(node_id, self.checked, self.state.pressed, self.state.disabled);
+        let visual = motion.switch_visual(
+            node_id,
+            self.checked,
+            self.state.pressed,
+            self.state.disabled,
+        );
         let progress = visual.pos.clamp(0.0, 1.0);
         self.draw_inner(
             canvas,
@@ -929,7 +955,8 @@ impl RectangularSwitch {
                 .min((on_rect.right() - off_rect.x).max(0.0));
             let ul_h = SpacingTokens::LABELED_SWITCH_UNDERLINE_HEIGHT * (1.0 - 0.15 * glide_arc);
             let ul_cx = off_rect.center_x() + (on_rect.center_x() - off_rect.center_x()) * progress;
-            let ul_x = (ul_cx - ul_w * 0.5).clamp(off_rect.x, (on_rect.right() - ul_w).max(off_rect.x));
+            let ul_x =
+                (ul_cx - ul_w * 0.5).clamp(off_rect.x, (on_rect.right() - ul_w).max(off_rect.x));
             let ul = DipRect::new(ul_x, off_rect.bottom() - ul_h - 1.0, ul_w, ul_h);
             let ul_color = if self.state.disabled {
                 theme.text_muted
@@ -954,12 +981,26 @@ impl RectangularSwitch {
         );
         let track_bg =
             bg_override.unwrap_or_else(|| self.target_track_bg(self.checked, self.state, theme));
+        let is_v5 = is_v5_obsidian_theme(theme);
         let thumb_color = if self.state.disabled {
             theme.text_muted
+        } else if is_v5 {
+            Rgba::lerp_transition(Rgba::from_rgb(0xB8, 0xC4, 0xD8), Rgba::WHITE, progress)
         } else {
             Rgba::lerp_transition(theme.text_primary, theme.text_on_accent, progress)
         };
         canvas.fill_rounded_rect(track, RadiiTokens::SWITCH_TRACK, track_bg)?;
+        if is_v5 && !self.state.disabled {
+            let border_alpha = ((1.0 - progress).clamp(0.0, 1.0) * 255.0).round() as u8;
+            if border_alpha > 0 {
+                canvas.stroke_rounded_rect(
+                    track,
+                    RadiiTokens::SWITCH_TRACK,
+                    Rgba::from_rgb(0x2E, 0x3B, 0x52).with_alpha(border_alpha),
+                    1.0,
+                )?;
+            }
+        }
         let thumb = if let Some(vis) = visual {
             self.thumb_rect_visual(track, vis, allow_motion)
         } else {
@@ -973,6 +1014,49 @@ impl RectangularSwitch {
             theme,
             self.state.effective().keyboard_focused,
         )
+    }
+}
+
+#[inline]
+const fn is_v5_obsidian_theme(theme: &ThemeTokens) -> bool {
+    !theme.is_light
+        && theme.window_shell_bg.r == 0x07
+        && theme.window_shell_bg.g == 0x09
+        && theme.window_shell_bg.b == 0x0E
+}
+
+/// Draws a standard content card surface, upgrading automatically to PredatorSense 5.0+
+/// angular chamfered surfaces with subtle metallic borders and top mode accents inside
+/// the V5 obsidian shell while preserving classic rounded cards elsewhere.
+pub fn draw_card_surface(
+    canvas: &mut Canvas<'_>,
+    rect: DipRect,
+    theme: &ThemeTokens,
+) -> Result<(), RenderError> {
+    if rect.is_empty() {
+        return Ok(());
+    }
+    if is_v5_obsidian_theme(theme) {
+        canvas.fill_rounded_rect(rect, 2.5, theme.card_bg)?;
+        let c = 9.0_f32.min(rect.width * 0.15).min(rect.height * 0.15);
+        let pts = [
+            DipPoint::new(rect.x, rect.y + 2.5),
+            DipPoint::new(rect.x + 2.5, rect.y),
+            DipPoint::new(rect.right() - c, rect.y),
+            DipPoint::new(rect.right(), rect.y + c),
+            DipPoint::new(rect.right(), rect.bottom() - 2.5),
+            DipPoint::new(rect.right() - 2.5, rect.bottom()),
+            DipPoint::new(rect.x + c, rect.bottom()),
+            DipPoint::new(rect.x, rect.bottom() - c),
+            DipPoint::new(rect.x, rect.y + 2.5),
+        ];
+        canvas.draw_polyline(&pts, theme.border_subtle, 1.0, false)?;
+        canvas.fill_rect(
+            DipRect::new(rect.x + 14.0, rect.y, 44.0_f32.min(rect.width * 0.35), 2.0),
+            theme.accent,
+        )
+    } else {
+        canvas.fill_rounded_rect(rect, RadiiTokens::CARD, theme.card_bg)
     }
 }
 
@@ -1053,16 +1137,16 @@ impl SettingSwitchRow {
         let mut x = row_rect.x;
         if let Some(icon_key) = icon_key {
             let half = Self::ICON_SIZE * 0.5;
-            let ir = DipRect::new(x, row_rect.center_y() - half, Self::ICON_SIZE, Self::ICON_SIZE);
+            let ir = DipRect::new(
+                x,
+                row_rect.center_y() - half,
+                Self::ICON_SIZE,
+                Self::ICON_SIZE,
+            );
             ThemedIcon::stroke(icon_key).draw(canvas, ir, theme.icon_foreground)?;
             x += Self::ICON_STEP;
         }
-        let label_rect = DipRect::new(
-            x,
-            row_rect.y,
-            (title_right - x).max(0.0),
-            row_rect.height,
-        );
+        let label_rect = DipRect::new(x, row_rect.y, (title_right - x).max(0.0), row_rect.height);
         let fmt = TextFormatSpec::new(
             TypographyTokens::FONT_FAMILY,
             TypographyTokens::FONT_SIZE_BODY,
@@ -1687,11 +1771,10 @@ impl SettingSliderRow {
     fn apply_drag_snap(&self, raw: f64) -> f64 {
         if !self.discrete_stops.is_empty()
             && self.drag_snap_step <= 0.0
-            && let Some(nearest) = self.discrete_stops.iter().min_by(|a, b| {
-                (a.value - raw)
-                    .abs()
-                    .total_cmp(&(b.value - raw).abs())
-            })
+            && let Some(nearest) = self
+                .discrete_stops
+                .iter()
+                .min_by(|a, b| (a.value - raw).abs().total_cmp(&(b.value - raw).abs()))
         {
             return nearest.value.clamp(self.min, self.max);
         }
@@ -1766,17 +1849,27 @@ impl SettingSliderRow {
         track_rect: DipRect,
     ) -> impl ExactSizeIterator<Item = (usize, DipRect)> + '_ {
         let mut left = track_rect.x;
-        self.discrete_stops.iter().enumerate().map(move |(i, stop)| {
-            let right = self.discrete_stops.get(i + 1).map_or(track_rect.right(), |next| {
-                (self.stop_center_x(track_rect, stop.value)
-                    + self.stop_center_x(track_rect, next.value)) * 0.5
-            });
-            let rect = DipRect::new(
-                left, track_rect.bottom(), (right - left).max(0.0), Self::STOP_CAPTION_HEIGHT,
-            );
-            left = right;
-            (i, rect)
-        })
+        self.discrete_stops
+            .iter()
+            .enumerate()
+            .map(move |(i, stop)| {
+                let right = self
+                    .discrete_stops
+                    .get(i + 1)
+                    .map_or(track_rect.right(), |next| {
+                        (self.stop_center_x(track_rect, stop.value)
+                            + self.stop_center_x(track_rect, next.value))
+                            * 0.5
+                    });
+                let rect = DipRect::new(
+                    left,
+                    track_rect.bottom(),
+                    (right - left).max(0.0),
+                    Self::STOP_CAPTION_HEIGHT,
+                );
+                left = right;
+                (i, rect)
+            })
     }
 
     /// Hit-tests clickable discrete stop captions underneath `track_rect`.
@@ -1794,7 +1887,11 @@ impl SettingSliderRow {
     /// Returns `Some(new_value)` when the value changed; `None` if disabled, missed, or unchanged.
     pub fn click_stop_caption(&mut self, track_rect: DipRect, pt: DipPoint) -> Option<f64> {
         let idx = self.hit_stop_caption(track_rect, pt)?;
-        let next = self.discrete_stops.get(idx)?.value.clamp(self.min, self.max);
+        let next = self
+            .discrete_stops
+            .get(idx)?
+            .value
+            .clamp(self.min, self.max);
         let old = self.draft_value;
         self.debounce.cancel();
         self.draft_value = next;
@@ -1854,7 +1951,12 @@ impl SettingSliderRow {
             let node_id = crate::motion::control_anim_id(
                 0xB000_0000_0000_0000,
                 &self.automation_id,
-                (track_rect.x, track_rect.y, track_rect.width, track_rect.height),
+                (
+                    track_rect.x,
+                    track_rect.y,
+                    track_rect.width,
+                    track_rect.height,
+                ),
             );
             motion.sync_slider(
                 node_id,
@@ -1876,7 +1978,15 @@ impl SettingSliderRow {
         }
         let hover_t = if effective.hovered { 1.0 } else { 0.0 };
         let press_t = if effective.pressed { 1.0 } else { 0.0 };
-        self.draw_inner(canvas, header_rect, track_rect, theme, locale, hover_t, press_t)
+        self.draw_inner(
+            canvas,
+            header_rect,
+            track_rect,
+            theme,
+            locale,
+            hover_t,
+            press_t,
+        )
     }
 
     /// Draws the slider with animated thumb hover expansion (`9 -> 10 DIP`), active press
@@ -1910,7 +2020,15 @@ impl SettingSliderRow {
                     .clamp(0.0, 1.0),
             )
         };
-        self.draw_inner(canvas, header_rect, track_rect, theme, locale, hover_t, press_t)
+        self.draw_inner(
+            canvas,
+            header_rect,
+            track_rect,
+            theme,
+            locale,
+            hover_t,
+            press_t,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1964,7 +2082,13 @@ impl SettingSliderRow {
             };
             let val_w = canvas
                 .text_cache_mut()
-                .measure_text_spec(val_str, val_fmt, header_rect.width * 0.5, header_rect.height, None)
+                .measure_text_spec(
+                    val_str,
+                    val_fmt,
+                    header_rect.width * 0.5,
+                    header_rect.height,
+                    None,
+                )
                 .map(|m| m.width)
                 .unwrap_or(48.0)
                 .min(header_rect.width * 0.5);
@@ -2175,8 +2299,7 @@ impl CpuFrequencySliderRow {
 
     pub fn new(title: impl Into<String>, unlimited_text: impl Into<String>) -> Self {
         let max = f64::from(Self::MAX_POLICY_MHZ + Self::UNLIMITED_STEP_MHZ);
-        let mut slider =
-            SettingSliderRow::new(title, f64::from(Self::FALLBACK_MIN_MHZ), max, max);
+        let mut slider = SettingSliderRow::new(title, f64::from(Self::FALLBACK_MIN_MHZ), max, max);
         slider.small_change = 50.0;
         slider.large_change = 250.0;
         slider.drag_snap_step = 100.0;
@@ -2319,7 +2442,9 @@ impl SettingActionRow {
         .with_wrap(true);
         canvas.draw_text_spec(&self.title, label_rect, fmt, theme.text_primary, None)?;
         match motion {
-            Some((m, id)) => self.button.draw_with_motion(canvas, btn_rect, theme, locale, m, id),
+            Some((m, id)) => self
+                .button
+                .draw_with_motion(canvas, btn_rect, theme, locale, m, id),
             None => self.button.draw(canvas, btn_rect, theme, locale),
         }
     }
@@ -2512,7 +2637,10 @@ mod tests {
         slider.step_by(1, now, false);
         assert_eq!(slider.draft_value, 45.0);
         slider.state.disabled = true;
-        assert_eq!(slider.poll_commit(now + std::time::Duration::from_secs(1)), None);
+        assert_eq!(
+            slider.poll_commit(now + std::time::Duration::from_secs(1)),
+            None
+        );
         assert_eq!(slider.draft_value, 40.0);
         slider.state.disabled = false;
         slider.drag_to_x(DipRect::new(0.0, 0.0, 130.0, 30.0), 115.0, now);
@@ -2695,8 +2823,14 @@ mod tests {
         assert!((on.right() - max_x).abs() < 0.001 && (on.height - rest_size).abs() < 0.001);
 
         let mid = sw.thumb_rect(track, 0.5, true);
-        assert!(mid.width > rest_size, "thumb should stretch horizontally mid-glide");
-        assert!(mid.height < rest_size, "thumb should squash vertically mid-glide");
+        assert!(
+            mid.width > rest_size,
+            "thumb should stretch horizontally mid-glide"
+        );
+        assert!(
+            mid.height < rest_size,
+            "thumb should squash vertically mid-glide"
+        );
         assert!((mid.width * mid.height - rest_area).abs() < 0.1);
         assert!((mid.center_y() - track.center_y()).abs() < 0.001);
 
@@ -2711,8 +2845,14 @@ mod tests {
         pressed.state.pressed = true;
         let p_off = pressed.thumb_rect(track, 0.0, true);
         let p_on = pressed.thumb_rect(track, 1.0, true);
-        assert!((p_off.x - min_x).abs() < 0.001 && p_off.width > rest_size && p_off.height < rest_size);
-        assert!((p_on.right() - max_x).abs() < 0.001 && p_on.width > rest_size && p_on.height < rest_size);
+        assert!(
+            (p_off.x - min_x).abs() < 0.001 && p_off.width > rest_size && p_off.height < rest_size
+        );
+        assert!(
+            (p_on.right() - max_x).abs() < 0.001
+                && p_on.width > rest_size
+                && p_on.height < rest_size
+        );
 
         // Reduced motion disables squash and stretch entirely.
         let reduced_mid = pressed.thumb_rect(track, 0.5, false);
@@ -2740,26 +2880,40 @@ mod tests {
             bg: None,
         };
         let impact_r = sw.thumb_rect_visual(track, impact, true);
-        assert!(impact_r.width < rest_size, "overshoot should lightly squash horizontally");
-        assert!(impact_r.height > rest_size, "overshoot should expand vertically");
+        assert!(
+            impact_r.width < rest_size,
+            "overshoot should lightly squash horizontally"
+        );
+        assert!(
+            impact_r.height > rest_size,
+            "overshoot should expand vertically"
+        );
     }
 
     #[test]
     fn dropdown_visible_rows_include_partial_rows_and_match_hit_testing() {
-        let popup = |scroll| DropdownPopup::compute(
-            DipRect::new(20.0, 48.0, 128.0, 30.0),
-            DipRect::new(0.0, 0.0, 600.0, 500.0),
-            32.0,
-            128.0,
-            1000,
-            scroll,
-        );
+        let popup = |scroll| {
+            DropdownPopup::compute(
+                DipRect::new(20.0, 48.0, 128.0, 30.0),
+                DipRect::new(0.0, 0.0, 600.0, 500.0),
+                32.0,
+                128.0,
+                1000,
+                scroll,
+            )
+        };
         assert_eq!(popup(0.0).visible_rows(), 0..10);
         let scrolled = popup(DropdownPopup::DEFAULT_ITEM_HEIGHT * 12.5);
         let inner = scrolled.inner_rect();
         assert_eq!(scrolled.visible_rows(), 12..23);
-        assert_eq!(scrolled.hit(DipPoint::new(inner.center_x(), inner.y + 1.0)), Some(12));
-        assert_eq!(scrolled.hit(DipPoint::new(inner.center_x(), inner.bottom() - 1.0)), Some(22));
+        assert_eq!(
+            scrolled.hit(DipPoint::new(inner.center_x(), inner.y + 1.0)),
+            Some(12)
+        );
+        assert_eq!(
+            scrolled.hit(DipPoint::new(inner.center_x(), inner.bottom() - 1.0)),
+            Some(22)
+        );
         assert_eq!(popup(f32::MAX).visible_rows(), 990..1000);
     }
 
@@ -2782,19 +2936,30 @@ mod tests {
         // Long list (10 items = 270 DIP) in tighter space above/below scrolls internally below.
         let tight_bounds = DipRect::new(0.0, 0.0, 500.0, 440.0);
         let mid_anchor = DipRect::new(180.0, 220.0, 290.0, 32.0);
-        let popup = DropdownPopup::compute(mid_anchor, tight_bounds, 32.0, mid_anchor.width, 10, 0.0);
+        let popup =
+            DropdownPopup::compute(mid_anchor, tight_bounds, 32.0, mid_anchor.width, 10, 0.0);
         assert!(
             !popup.opens_above,
             "dropdown with usable space below and no full fit above must open downward"
         );
         assert!(popup.rect.y >= mid_anchor.bottom());
         assert!(popup.rect.bottom() <= tight_bounds.bottom());
-        assert!(popup.max_scroll() > 0.5, "overflowing downward popup must scroll");
+        assert!(
+            popup.max_scroll() > 0.5,
+            "overflowing downward popup must scroll"
+        );
 
         // Scrolling clamps cleanly and updates hit-testing to lower items.
         let mut st = DropdownPopupState::default();
         assert!(st.scroll_by(&popup, -2.0));
-        let scrolled = DropdownPopup::compute(mid_anchor, tight_bounds, 32.0, mid_anchor.width, 10, st.scroll_y);
+        let scrolled = DropdownPopup::compute(
+            mid_anchor,
+            tight_bounds,
+            32.0,
+            mid_anchor.width,
+            10,
+            st.scroll_y,
+        );
         assert!(scrolled.scroll_y > 0.0);
         let inner = scrolled.inner_rect();
         let hit_idx = scrolled.hit(DipPoint::new(inner.center_x(), inner.y + 10.0));
@@ -2802,13 +2967,18 @@ mod tests {
 
         // Near bottom edge (< 3 items fit below, abundant space above) -> flips upward cleanly.
         let bottom_anchor = DipRect::new(180.0, 500.0, 290.0, 32.0);
-        let flipped = DropdownPopup::compute(bottom_anchor, bounds, 32.0, bottom_anchor.width, 5, 0.0);
-        assert!(flipped.opens_above, "tight bottom trigger should flip upward");
+        let flipped =
+            DropdownPopup::compute(bottom_anchor, bounds, 32.0, bottom_anchor.width, 5, 0.0);
+        assert!(
+            flipped.opens_above,
+            "tight bottom trigger should flip upward"
+        );
         assert!(flipped.rect.bottom() <= bottom_anchor.y);
     }
 
     #[test]
-    fn slider_discrete_stops_display_friendly_label_support_clickable_captions_and_ignore_disabled() {
+    fn slider_discrete_stops_display_friendly_label_support_clickable_captions_and_ignore_disabled()
+    {
         let mut slider = SettingSliderRow::new("Fan Response", 0.0, 2.0, 1.0);
         slider.drag_snap_step = 1.0;
         slider.set_labeled_stops([(0.0, "Fast"), (1.0, "Balanced"), (2.0, "Smooth")]);
@@ -2894,8 +3064,15 @@ mod tests {
         let hovered = slider.state;
         slider.state.pressed = true;
         slider.sync_motion(&mut motion, 910, hovered, t0 + Duration::from_millis(60));
-        let dragged_val = slider.drag_to_x(track, track.center_x() + 60.0, t0 + Duration::from_millis(60));
-        assert!(dragged_val > 120.0, "drag thumb position must update immediately");
+        let dragged_val = slider.drag_to_x(
+            track,
+            track.center_x() + 60.0,
+            t0 + Duration::from_millis(60),
+        );
+        assert!(
+            dragged_val > 120.0,
+            "drag thumb position must update immediately"
+        );
 
         let _ = motion.tick(t0 + Duration::from_millis(200));
         assert!(motion.is_idle());
@@ -2904,5 +3081,32 @@ mod tests {
         slider.state.disabled = true;
         slider.sync_motion(&mut motion, 910, hovered, t0 + Duration::from_millis(210));
         assert!(motion.is_idle());
+    }
+
+    #[test]
+    fn v5_obsidian_switch_track_uses_slate_off_and_accent_on() {
+        let mut v5 = ThemeTokens::default();
+        v5.is_light = false;
+        v5.window_shell_bg = Rgba::from_rgb(0x07, 0x09, 0x0E);
+        v5.accent = Rgba::from_rgb(0x00, 0xD4, 0xFF);
+        v5.control_active = v5.accent;
+        v5.text_on_accent = Rgba::WHITE;
+        assert!(is_v5_obsidian_theme(&v5));
+
+        let sw = RectangularSwitch {
+            checked: false,
+            on_text: None,
+            off_text: None,
+            state: InteractionState::default(),
+            automation_id: "SwV5".into(),
+        };
+        assert_eq!(
+            sw.target_track_bg(false, InteractionState::default(), &v5),
+            Rgba::from_rgb(0x1C, 0x24, 0x36)
+        );
+        assert_eq!(
+            sw.target_track_bg(true, InteractionState::default(), &v5),
+            Rgba::from_rgb(0x00, 0xD4, 0xFF)
+        );
     }
 }

@@ -698,7 +698,7 @@ impl NativeView for HotkeysView {
 
         canvas.push_clip(l.scroll_viewport);
 
-        canvas.fill_rounded_rect(l.rows_card, RadiiTokens::CARD, ctx.theme.card_bg)?;
+        preysense_ui::controls::draw_card_surface(canvas, l.rows_card, &ctx.theme)?;
         let label_fmt = TextFormatKey::new(
             TypographyTokens::FONT_FAMILY,
             TypographyTokens::FONT_SIZE_BODY,
@@ -834,7 +834,7 @@ impl NativeView for HotkeysView {
             )?;
         }
 
-        canvas.fill_rounded_rect(l.mode_key_card, RadiiTokens::CARD, ctx.theme.card_bg)?;
+        preysense_ui::controls::draw_card_surface(canvas, l.mode_key_card, &ctx.theme)?;
         let mode_items = self.mode_key_items(ctx);
         SettingDropdownRow {
             title: ctx.tr(StringKey::Mode_Key_Behavior).to_string(),

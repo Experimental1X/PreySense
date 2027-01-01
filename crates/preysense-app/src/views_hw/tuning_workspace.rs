@@ -9,7 +9,7 @@ use preysense_ui::controls::{InteractionState, SettingDropdownRow, WindowTitleBa
 use preysense_ui::dpi::{DipPoint, DipRect, PxRect};
 use preysense_ui::motion::MotionEngine;
 use preysense_ui::renderer::{Canvas, RenderError};
-use preysense_ui::theme::{RadiiTokens, SpacingTokens};
+use preysense_ui::theme::SpacingTokens;
 use preysense_ui::uia::{UiaControlKind, UiaTreeStore};
 use preysense_ui::window::MouseButton;
 
@@ -182,11 +182,7 @@ impl TuningWorkspace {
     }
 
     fn body_top(&self) -> f32 {
-        if self.embedded {
-            6.0 + SELECTOR_CARD_HEIGHT + SpacingTokens::MAIN_SECTION_MARGIN
-        } else {
-            BODY_TOP
-        }
+        if self.embedded { 6.0 } else { BODY_TOP }
     }
 
     fn gear_rect(&self, bounds: DipRect) -> Option<DipRect> {
@@ -194,23 +190,23 @@ impl TuningWorkspace {
     }
 
     fn layout(&self, bounds: DipRect) -> WorkspaceLayout {
-        let selector_card = standard_content_rect(
-            bounds,
-            bounds.y
-                + if self.embedded {
-                    6.0
-                } else {
-                    SpacingTokens::TITLE_BAR_HEIGHT + 8.0
-                },
-            SELECTOR_CARD_HEIGHT,
-        );
-        let pad = SpacingTokens::CARD_PADDING;
-        let selector_row = DipRect::new(
-            selector_card.x + pad,
-            selector_card.y + pad,
-            (selector_card.width - 2.0 * pad).max(0.0),
-            30.0,
-        );
+        let (selector_card, selector_row) = if self.embedded {
+            (DipRect::ZERO, DipRect::ZERO)
+        } else {
+            let selector_card = standard_content_rect(
+                bounds,
+                bounds.y + SpacingTokens::TITLE_BAR_HEIGHT + 8.0,
+                SELECTOR_CARD_HEIGHT,
+            );
+            let pad = SpacingTokens::CARD_PADDING;
+            let selector_row = DipRect::new(
+                selector_card.x + pad,
+                selector_card.y + pad,
+                (selector_card.width - 2.0 * pad).max(0.0),
+                30.0,
+            );
+            (selector_card, selector_row)
+        };
         let body_top = self.body_top();
         let pane_y = bounds.y + body_top;
         let pane_h = (bounds.bottom() - pane_y).max(0.0);
@@ -417,42 +413,44 @@ impl HwViewSurface for TuningWorkspace {
                 None,
             );
         }
-        let combo = self.mode_dropdown.combo_rect(layout.selector_row);
-        push_uia_node(
-            store,
-            ROOT_UIA_ID,
-            &mut children,
-            SHARED_MODE_UIA_ID,
-            "Tuning.ComboModeSelect",
-            ctx.tr(StringKey::Performance_Mode),
-            UiaControlKind::ComboBox,
-            dip_rect_to_screen_px(combo, origin_px, ctx.dpi),
-            ctx.can_write_hardware && !self.mode_dropdown.state.disabled,
-            Some(power_mode_label(self.selected_mode(), ctx).to_string()),
-            None,
-            None,
-            None,
-        );
-        if self.mode_dropdown.popup_open {
-            let popup = self.popup(&layout, bounds);
-            let inner = popup.inner_rect();
-            for (i, &mode) in self.available_modes.iter().enumerate() {
-                if let Some(clipped) = popup.row_rect(i).intersect(inner) {
-                    push_uia_node(
-                        store,
-                        ROOT_UIA_ID,
-                        &mut children,
-                        1060 + i as u64,
-                        &format!("Tuning.ComboModeSelect.Item.{i}"),
-                        power_mode_label(mode, ctx),
-                        UiaControlKind::Button,
-                        dip_rect_to_screen_px(clipped, origin_px, ctx.dpi),
-                        true,
-                        None,
-                        None,
-                        None,
-                        None,
-                    );
+        if !self.embedded {
+            let combo = self.mode_dropdown.combo_rect(layout.selector_row);
+            push_uia_node(
+                store,
+                ROOT_UIA_ID,
+                &mut children,
+                SHARED_MODE_UIA_ID,
+                "Tuning.ComboModeSelect",
+                ctx.tr(StringKey::Performance_Mode),
+                UiaControlKind::ComboBox,
+                dip_rect_to_screen_px(combo, origin_px, ctx.dpi),
+                ctx.can_write_hardware && !self.mode_dropdown.state.disabled,
+                Some(power_mode_label(self.selected_mode(), ctx).to_string()),
+                None,
+                None,
+                None,
+            );
+            if self.mode_dropdown.popup_open {
+                let popup = self.popup(&layout, bounds);
+                let inner = popup.inner_rect();
+                for (i, &mode) in self.available_modes.iter().enumerate() {
+                    if let Some(clipped) = popup.row_rect(i).intersect(inner) {
+                        push_uia_node(
+                            store,
+                            ROOT_UIA_ID,
+                            &mut children,
+                            1060 + i as u64,
+                            &format!("Tuning.ComboModeSelect.Item.{i}"),
+                            power_mode_label(mode, ctx),
+                            UiaControlKind::Button,
+                            dip_rect_to_screen_px(clipped, origin_px, ctx.dpi),
+                            true,
+                            None,
+                            None,
+                            None,
+                            None,
+                        );
+                    }
                 }
             }
         }
@@ -527,28 +525,30 @@ impl HwViewSurface for TuningWorkspace {
         }
 
         let layout = self.layout(bounds);
-        canvas.fill_rounded_rect(layout.selector_card, RadiiTokens::CARD, theme.card_bg)?;
-        let mut dropdown = self.mode_dropdown.clone();
-        dropdown.title = ctx.tr(StringKey::Performance_Mode).to_string();
-        dropdown.items = self
-            .available_modes
-            .iter()
-            .map(|&mode| power_mode_label(mode, ctx).to_string())
-            .collect();
-        dropdown.state = InteractionState {
-            hovered: self.hover == Some(WorkspaceHit::Mode),
-            pressed: self.pressed == Some(WorkspaceHit::Mode),
-            disabled: !ctx.can_write_hardware || self.mode_dropdown.state.disabled,
-            keyboard_focused: false,
-        };
-        dropdown.draw_with_motion(
-            canvas,
-            layout.selector_row,
-            theme,
-            loc,
-            &self.motion,
-            NODE_MODE_COMBO,
-        )?;
+        if !self.embedded {
+            preysense_ui::controls::draw_card_surface(canvas, layout.selector_card, theme)?;
+            let mut dropdown = self.mode_dropdown.clone();
+            dropdown.title = ctx.tr(StringKey::Performance_Mode).to_string();
+            dropdown.items = self
+                .available_modes
+                .iter()
+                .map(|&mode| power_mode_label(mode, ctx).to_string())
+                .collect();
+            dropdown.state = InteractionState {
+                hovered: self.hover == Some(WorkspaceHit::Mode),
+                pressed: self.pressed == Some(WorkspaceHit::Mode),
+                disabled: !ctx.can_write_hardware || self.mode_dropdown.state.disabled,
+                keyboard_focused: false,
+            };
+            dropdown.draw_with_motion(
+                canvas,
+                layout.selector_row,
+                theme,
+                loc,
+                &self.motion,
+                NODE_MODE_COMBO,
+            )?;
+        }
 
         // The fan controls occupy a slot in the left pane. Paint the pane
         // with the open popup last so it also wins overlapping hit tests.
@@ -641,7 +641,8 @@ impl HwViewSurface for TuningWorkspace {
         }
         let layout = self.layout(bounds);
         if self.gear_rect(bounds).is_some_and(|r| r.contains(pt))
-            || (ctx.can_write_hardware
+            || (!self.embedded
+                && ctx.can_write_hardware
                 && !self.mode_dropdown.state.disabled
                 && self
                     .mode_dropdown
@@ -699,10 +700,12 @@ impl HwViewSurface for TuningWorkspace {
             .is_some_and(|r| r.contains(pt))
             .then_some(WorkspaceHit::Settings)
             .or_else(|| {
-                self.mode_dropdown
-                    .combo_rect(layout.selector_row)
-                    .contains(pt)
-                    .then_some(WorkspaceHit::Mode)
+                (!self.embedded
+                    && self
+                        .mode_dropdown
+                        .combo_rect(layout.selector_row)
+                        .contains(pt))
+                .then_some(WorkspaceHit::Mode)
             })
             .or_else(|| self.footer_hit(&layout, pt, ctx));
         let prev_hover = std::mem::replace(&mut self.hover, selector_hit);
@@ -821,6 +824,7 @@ impl HwViewSurface for TuningWorkspace {
             return true;
         }
         if button == MouseButton::Left
+            && !self.embedded
             && ctx.can_write_hardware
             && !self.mode_dropdown.state.disabled
             && self
@@ -943,10 +947,15 @@ impl HwViewSurface for TuningWorkspace {
         if self.fans.settings_expanded {
             return true;
         }
+        let layout = self.layout(bounds);
+        if self.tuning.has_dropdown() {
+            return self
+                .tuning
+                .handle_mouse_wheel(pt, delta, layout.tuning_pane, ctx);
+        }
         if self.dismiss_popup() {
             return true;
         }
-        let layout = self.layout(bounds);
         if layout.tuning_pane.contains(pt) {
             self.tuning
                 .handle_mouse_wheel(pt, delta, layout.tuning_pane, ctx)
@@ -1364,5 +1373,43 @@ mod tests {
         assert!(layout.tuning_pane.width > 0.0);
         assert!(layout.fans_pane.width > 0.0);
         assert!(layout.fans_pane.right() <= bounds.right() + 0.01);
+    }
+
+    #[test]
+    fn embedded_scenario_omits_duplicate_mode_dropdown_and_keeps_boost_popup_open_on_wheel() {
+        let ctx = HwViewContext::default();
+        let mut view = TuningWorkspace::new();
+        view.embedded = true;
+        view.tuning.fan_controls_first = true;
+        view.tuning.cpu_boost_supported = true;
+        view.tuning.apply_cpu_boost = true;
+        view.fans.supports_software_curve = false;
+        view.fans.supports_native_ec = false;
+        view.fans.supports_coolboost = true;
+        view.fans.inline_coolboost_enabled = true;
+
+        let bounds = DipRect::new(0.0, 0.0, 900.0, 620.0);
+        let layout = view.layout(bounds);
+        assert!(layout.selector_card.is_empty());
+        assert!(layout.selector_row.is_empty());
+
+        let mut store = UiaTreeStore::new(Default::default(), 1);
+        view.register_uia(&mut store, &ctx, PxRect::new(0, 0, 900, 620));
+        assert!(store.get(SHARED_MODE_UIA_ID).is_none());
+
+        let boost_node = store.get(1023).expect("CPU boost combo");
+        let r = boost_node.bounds_screen_px;
+        let boost_pt = DipPoint::new((r.left + r.width / 2) as f32, (r.top + r.height / 2) as f32);
+        assert!(view.handle_pointer_down(boost_pt, MouseButton::Left, bounds, &ctx));
+        assert!(view.handle_pointer_up(boost_pt, MouseButton::Left, bounds, &ctx));
+        assert!(view.tuning.has_dropdown());
+
+        assert!(view.handle_mouse_wheel(
+            DipPoint::new(boost_pt.x, boost_pt.y + 40.0),
+            -1.0,
+            bounds,
+            &ctx,
+        ));
+        assert!(view.tuning.has_dropdown());
     }
 }

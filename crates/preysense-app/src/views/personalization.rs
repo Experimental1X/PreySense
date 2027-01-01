@@ -1240,7 +1240,7 @@ impl NativeView for PersonalizationView {
 
         canvas.push_clip(l.scroll_viewport);
 
-        canvas.fill_rounded_rect(l.main_card, RadiiTokens::CARD, ctx.theme.card_bg)?;
+        preysense_ui::controls::draw_card_surface(canvas, l.main_card, &ctx.theme)?;
         SettingDropdownRow {
             title: ctx.tr(StringKey::Language).to_string(),
             state_text: String::new(),
@@ -1353,7 +1353,7 @@ impl NativeView for PersonalizationView {
         }
 
         // Always-visible Boot section (firmware readback authoritative).
-        canvas.fill_rounded_rect(l.boot_card, RadiiTokens::CARD, ctx.theme.card_bg)?;
+        preysense_ui::controls::draw_card_surface(canvas, l.boot_card, &ctx.theme)?;
         draw_section_header(
             canvas,
             l.boot_header,

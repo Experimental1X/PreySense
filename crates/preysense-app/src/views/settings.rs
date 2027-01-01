@@ -45,6 +45,10 @@ pub struct SettingsSnapshot {
     pub lcd_overdrive_enabled: bool,
     pub can_change_lcd_overdrive: bool,
 
+    pub battery_charge_limit_available: bool,
+    pub battery_charge_limit_enabled: bool,
+    pub can_change_battery_charge_limit: bool,
+
     pub debug_logging_enabled: bool,
 }
 
@@ -60,6 +64,9 @@ impl Default for SettingsSnapshot {
             lcd_overdrive_available: false,
             lcd_overdrive_enabled: false,
             can_change_lcd_overdrive: false,
+            battery_charge_limit_available: false,
+            battery_charge_limit_enabled: false,
+            can_change_battery_charge_limit: false,
             debug_logging_enabled: false,
         }
     }
@@ -75,10 +82,11 @@ struct SettingsLayout {
     update_freq_row: DipRect,
     hw_card: Option<DipRect>,
     lcd_overdrive_row: Option<DipRect>,
-    links_card: DipRect,
-    personalization_row: DipRect,
-    hotkeys_row: DipRect,
-    diagnostics_row: DipRect,
+    battery_charge_limit_row: Option<DipRect>,
+    links_card: Option<DipRect>,
+    personalization_row: Option<DipRect>,
+    hotkeys_row: Option<DipRect>,
+    diagnostics_row: Option<DipRect>,
     btn_check_updates: DipRect,
     btn_quit: DipRect,
 }
@@ -300,9 +308,12 @@ impl SettingsWindowView {
         let app_rel = DipRect::new(pad_x, y, card_w, app_h);
         y += app_h + gap;
 
-        // Card 2: Hardware (LCD Overdrive only; Battery controls live in Battery.Window)
-        let hw_rel = if self.snapshot.lcd_overdrive_available {
-            let hw_h = cp * 2.0 + row_h;
+        // Card 2: Hardware (LCD Overdrive & Battery 80% Charge Limit, capability-gated)
+        let hw_rows = usize::from(self.snapshot.lcd_overdrive_available)
+            + usize::from(self.snapshot.battery_charge_limit_available);
+        let hw_rel = if hw_rows > 0 {
+            let hw_h =
+                cp * 2.0 + row_h * hw_rows as f32 + row_gap * hw_rows.saturating_sub(1) as f32;
             let r = DipRect::new(pad_x, y, card_w, hw_h);
             y += hw_h + gap;
             Some(r)
@@ -310,11 +321,16 @@ impl SettingsWindowView {
             None
         };
 
-        // Card 3: Navigation rows (34 DIP rows, 6 DIP symmetric outer & inter-row padding around hover pills)
-        let nav_pad = SpacingTokens::STANDARD_ROW_MARGIN_V;
-        let links_h = nav_pad * 2.0 + row_h * 3.0 + row_gap * 2.0;
-        let links_rel = DipRect::new(pad_x, y, card_w, links_h);
-        y += links_h;
+        // Card 3: Navigation rows (standalone window only; V5 top bar hosts these tabs)
+        let links_rel = if embedded {
+            None
+        } else {
+            let nav_pad = SpacingTokens::STANDARD_ROW_MARGIN_V;
+            let links_h = nav_pad * 2.0 + row_h * 3.0 + row_gap * 2.0;
+            let r = DipRect::new(pad_x, y, card_w, links_h);
+            y += links_h;
+            Some(r)
+        };
 
         let content_height = y;
         let footer_h = WindowFooterSurface::desired_height();
@@ -338,31 +354,38 @@ impl SettingsWindowView {
         ay += row_h + row_gap;
         let update_freq_row = DipRect::new(app_card.x + cp, ay, inner_w, row_h);
 
-        let (hw_card, lcd_overdrive_row) = if let Some(hr) = hw_rel {
+        let (hw_card, lcd_overdrive_row, battery_charge_limit_row) = if let Some(hr) = hw_rel {
             let hc = shift(hr);
-            let lr = DipRect::new(hc.x + cp, hc.y + cp, inner_w, row_h);
-            (Some(hc), Some(lr))
+            let mut hy = hc.y + cp;
+            let lr = if self.snapshot.lcd_overdrive_available {
+                let r = DipRect::new(hc.x + cp, hy, inner_w, row_h);
+                hy += row_h + row_gap;
+                Some(r)
+            } else {
+                None
+            };
+            let br = if self.snapshot.battery_charge_limit_available {
+                Some(DipRect::new(hc.x + cp, hy, inner_w, row_h))
+            } else {
+                None
+            };
+            (Some(hc), lr, br)
         } else {
-            (None, None)
+            (None, None, None)
         };
 
-        let links_card = shift(links_rel);
-        let nav_pad = SpacingTokens::STANDARD_ROW_MARGIN_V;
-        let nav_w = card_w - nav_pad * 2.0;
-        let personalization_row =
-            DipRect::new(links_card.x + nav_pad, links_card.y + nav_pad, nav_w, row_h);
-        let hotkeys_row = DipRect::new(
-            links_card.x + nav_pad,
-            personalization_row.bottom() + row_gap,
-            nav_w,
-            row_h,
-        );
-        let diagnostics_row = DipRect::new(
-            links_card.x + nav_pad,
-            hotkeys_row.bottom() + row_gap,
-            nav_w,
-            row_h,
-        );
+        let (links_card, personalization_row, hotkeys_row, diagnostics_row) =
+            if let Some(lr) = links_rel {
+                let lc = shift(lr);
+                let nav_pad = SpacingTokens::STANDARD_ROW_MARGIN_V;
+                let nav_w = card_w - nav_pad * 2.0;
+                let p_row = DipRect::new(lc.x + nav_pad, lc.y + nav_pad, nav_w, row_h);
+                let h_row = DipRect::new(lc.x + nav_pad, p_row.bottom() + row_gap, nav_w, row_h);
+                let d_row = DipRect::new(lc.x + nav_pad, h_row.bottom() + row_gap, nav_w, row_h);
+                (Some(lc), Some(p_row), Some(h_row), Some(d_row))
+            } else {
+                (None, None, None, None)
+            };
 
         let footer = WindowFooterSurface {
             buttons: vec![
@@ -383,6 +406,7 @@ impl SettingsWindowView {
                 update_freq_row,
                 hw_card,
                 lcd_overdrive_row,
+                battery_charge_limit_row,
                 links_card,
                 personalization_row,
                 hotkeys_row,
@@ -456,31 +480,46 @@ impl NativeView for SettingsWindowView {
             ));
             id += 1;
         }
+        if let Some(bat_r) = l.battery_charge_limit_row {
+            frame.controls.push(ControlRecord::toggle(
+                id,
+                "Settings.BatteryChargeLimit",
+                ctx.tr(StringKey::Battery_Charge_Limit),
+                bat_r,
+                self.snapshot.battery_charge_limit_enabled,
+                self.snapshot.can_change_battery_charge_limit,
+            ));
+            id += 1;
+        }
 
-        frame.controls.push(ControlRecord::button(
-            id,
-            ids::PERSONALIZATION,
-            ctx.tr(StringKey::Personalization),
-            l.personalization_row,
-            true,
-        ));
-        id += 1;
-        frame.controls.push(ControlRecord::button(
-            id,
-            ids::HOTKEYS,
-            ctx.tr(StringKey::Hotkeys),
-            l.hotkeys_row,
-            true,
-        ));
-        id += 1;
-        frame.controls.push(ControlRecord::button(
-            id,
-            ids::HARDWARE_DIAGNOSTICS,
-            ctx.tr(StringKey::Hardware_Diagnostics),
-            l.diagnostics_row,
-            true,
-        ));
-        id += 1;
+        if let (Some(p_row), Some(h_row), Some(d_row)) =
+            (l.personalization_row, l.hotkeys_row, l.diagnostics_row)
+        {
+            frame.controls.push(ControlRecord::button(
+                id,
+                ids::PERSONALIZATION,
+                ctx.tr(StringKey::Personalization),
+                p_row,
+                true,
+            ));
+            id += 1;
+            frame.controls.push(ControlRecord::button(
+                id,
+                ids::HOTKEYS,
+                ctx.tr(StringKey::Hotkeys),
+                h_row,
+                true,
+            ));
+            id += 1;
+            frame.controls.push(ControlRecord::button(
+                id,
+                ids::HARDWARE_DIAGNOSTICS,
+                ctx.tr(StringKey::Hardware_Diagnostics),
+                d_row,
+                true,
+            ));
+            id += 1;
+        }
         frame.clip_content_controls(l.scroll_viewport);
 
         let check_label = if self.snapshot.update_available {
@@ -533,7 +572,7 @@ impl NativeView for SettingsWindowView {
         canvas.push_clip(l.scroll_viewport);
 
         // Card 1: Application
-        canvas.fill_rounded_rect(l.app_card, RadiiTokens::CARD, ctx.theme.card_bg)?;
+        preysense_ui::controls::draw_card_surface(canvas, l.app_card, &ctx.theme)?;
         SettingSwitchRow {
             title: ctx.tr(StringKey::Run_on_Startup).to_string(),
             icon_key: None,
@@ -584,114 +623,143 @@ impl NativeView for SettingsWindowView {
         )?;
 
         // Card 2: Hardware
-        if let (Some(hc), Some(lcd_r)) = (l.hw_card, l.lcd_overdrive_row) {
-            canvas.fill_rounded_rect(hc, RadiiTokens::CARD, ctx.theme.card_bg)?;
-            SettingSwitchRow {
-                title: ctx.tr(StringKey::LCD_Overdrive).to_string(),
-                icon_key: None,
-                warning_tooltip: None,
-                switch: RectangularSwitch {
-                    checked: self.snapshot.lcd_overdrive_enabled,
-                    on_text: None,
-                    off_text: None,
-                    state: self.state_for(
-                        "Settings.LcdOverdrive",
-                        self.snapshot.can_change_lcd_overdrive,
-                    ),
-                    automation_id: "Settings.LcdOverdrive".to_string(),
-                },
+        if let Some(hc) = l.hw_card {
+            preysense_ui::controls::draw_card_surface(canvas, hc, &ctx.theme)?;
+            if let Some(lcd_r) = l.lcd_overdrive_row {
+                SettingSwitchRow {
+                    title: ctx.tr(StringKey::LCD_Overdrive).to_string(),
+                    icon_key: None,
+                    warning_tooltip: None,
+                    switch: RectangularSwitch {
+                        checked: self.snapshot.lcd_overdrive_enabled,
+                        on_text: None,
+                        off_text: None,
+                        state: self.state_for(
+                            "Settings.LcdOverdrive",
+                            self.snapshot.can_change_lcd_overdrive,
+                        ),
+                        automation_id: "Settings.LcdOverdrive".to_string(),
+                    },
+                }
+                .draw_with_motion(
+                    canvas,
+                    lcd_r,
+                    &ctx.theme,
+                    ctx.locale.code(),
+                    &self.motion,
+                    hash_control_id("Settings.LcdOverdrive"),
+                )?;
             }
-            .draw_with_motion(
-                canvas,
-                lcd_r,
-                &ctx.theme,
-                ctx.locale.code(),
-                &self.motion,
-                hash_control_id("Settings.LcdOverdrive"),
-            )?;
+            if let Some(bat_r) = l.battery_charge_limit_row {
+                SettingSwitchRow {
+                    title: ctx.tr(StringKey::Battery_Charge_Limit).to_string(),
+                    icon_key: None,
+                    warning_tooltip: None,
+                    switch: RectangularSwitch {
+                        checked: self.snapshot.battery_charge_limit_enabled,
+                        on_text: Some("80%".to_string()),
+                        off_text: Some("100%".to_string()),
+                        state: self.state_for(
+                            "Settings.BatteryChargeLimit",
+                            self.snapshot.can_change_battery_charge_limit,
+                        ),
+                        automation_id: "Settings.BatteryChargeLimit".to_string(),
+                    },
+                }
+                .draw_with_motion(
+                    canvas,
+                    bat_r,
+                    &ctx.theme,
+                    ctx.locale.code(),
+                    &self.motion,
+                    hash_control_id("Settings.BatteryChargeLimit"),
+                )?;
+            }
         }
 
         // Card 3: Navigation rows (leading icon, title, right chevron, subtle separators)
-        canvas.fill_rounded_rect(l.links_card, RadiiTokens::CARD, ctx.theme.card_bg)?;
-        let nav_fmt = TextFormatKey::new(
-            TypographyTokens::FONT_FAMILY,
-            TypographyTokens::FONT_SIZE_BODY,
-            TextWeight::Medium,
-            ctx.locale.code(),
-        )
-        .with_align(TextAlign::Leading, VerticalAlign::Center)
-        .with_ellipsis(true);
-        let nav_rows = [
-            (
-                l.personalization_row,
-                "Lucide.Palette",
-                StringKey::Personalization,
-                ids::PERSONALIZATION,
-            ),
-            (
-                l.hotkeys_row,
-                "Lucide.Keyboard",
-                StringKey::Hotkeys,
-                ids::HOTKEYS,
-            ),
-            (
-                l.diagnostics_row,
-                "Lucide.Activity",
-                StringKey::Hardware_Diagnostics,
-                ids::HARDWARE_DIAGNOSTICS,
-            ),
-        ];
-        for (idx, (rect, icon_key, title_key, id)) in nav_rows.into_iter().enumerate() {
-            let st = self.state_for(id, true);
-            let node_id = hash_control_id(id);
-            let default_bg = nav_row_bg(st, &ctx.theme);
-            let bg = self
-                .motion
-                .current_color(TrackKey::new(node_id, AnimatedProperty::Background))
-                .unwrap_or(default_bg);
-            if bg.a > 0 {
-                canvas.fill_rounded_rect(rect, RadiiTokens::CONTROL, bg)?;
-            }
-            let icon_color = if st.hovered || st.pressed {
-                ctx.theme.text_primary
-            } else {
-                ctx.theme.text_secondary
-            };
-            let chevron_color = if st.hovered || st.pressed {
-                ctx.theme.text_secondary
-            } else {
-                ctx.theme.text_muted
-            };
-            let cp = SpacingTokens::CARD_PADDING;
-            let row_gap = SpacingTokens::STANDARD_ROW_MARGIN_V;
-            let icon_rect = DipRect::new(l.links_card.x + cp, rect.center_y() - 8.0, 16.0, 16.0);
-            ThemedIcon::stroke(icon_key).draw(canvas, icon_rect, icon_color)?;
-            let chevron_rect = DipRect::new(
-                l.links_card.right() - cp - 14.0,
-                rect.center_y() - 7.0,
-                14.0,
-                14.0,
-            );
-            ThemedIcon::stroke("Lucide.ChevronRight").draw(canvas, chevron_rect, chevron_color)?;
-            let text_x = icon_rect.right() + 8.0;
-            let text_w = (chevron_rect.x - text_x - 8.0).max(0.0);
-            canvas.draw_text(
-                ctx.tr(title_key),
-                DipRect::new(text_x, rect.y, text_w, rect.height),
-                &nav_fmt,
-                ctx.theme.text_primary,
-                None,
-            )?;
-            if idx < 2 {
-                canvas.fill_rect(
-                    DipRect::new(
-                        l.links_card.x + cp,
-                        rect.bottom() + (row_gap - 1.0) * 0.5,
-                        (l.links_card.width - cp * 2.0).max(0.0),
-                        1.0,
-                    ),
-                    ctx.theme.separator,
+        if let (Some(lc), Some(p_row), Some(h_row), Some(d_row)) = (
+            l.links_card,
+            l.personalization_row,
+            l.hotkeys_row,
+            l.diagnostics_row,
+        ) {
+            preysense_ui::controls::draw_card_surface(canvas, lc, &ctx.theme)?;
+            let nav_fmt = TextFormatKey::new(
+                TypographyTokens::FONT_FAMILY,
+                TypographyTokens::FONT_SIZE_BODY,
+                TextWeight::Medium,
+                ctx.locale.code(),
+            )
+            .with_align(TextAlign::Leading, VerticalAlign::Center)
+            .with_ellipsis(true);
+            let nav_rows = [
+                (
+                    p_row,
+                    "Lucide.Palette",
+                    StringKey::Personalization,
+                    ids::PERSONALIZATION,
+                ),
+                (h_row, "Lucide.Keyboard", StringKey::Hotkeys, ids::HOTKEYS),
+                (
+                    d_row,
+                    "Lucide.Activity",
+                    StringKey::Hardware_Diagnostics,
+                    ids::HARDWARE_DIAGNOSTICS,
+                ),
+            ];
+            for (idx, (rect, icon_key, title_key, id)) in nav_rows.into_iter().enumerate() {
+                let st = self.state_for(id, true);
+                let node_id = hash_control_id(id);
+                let default_bg = nav_row_bg(st, &ctx.theme);
+                let bg = self
+                    .motion
+                    .current_color(TrackKey::new(node_id, AnimatedProperty::Background))
+                    .unwrap_or(default_bg);
+                if bg.a > 0 {
+                    canvas.fill_rounded_rect(rect, RadiiTokens::CONTROL, bg)?;
+                }
+                let icon_color = if st.hovered || st.pressed {
+                    ctx.theme.text_primary
+                } else {
+                    ctx.theme.text_secondary
+                };
+                let chevron_color = if st.hovered || st.pressed {
+                    ctx.theme.text_secondary
+                } else {
+                    ctx.theme.text_muted
+                };
+                let cp = SpacingTokens::CARD_PADDING;
+                let row_gap = SpacingTokens::STANDARD_ROW_MARGIN_V;
+                let icon_rect = DipRect::new(lc.x + cp, rect.center_y() - 8.0, 16.0, 16.0);
+                ThemedIcon::stroke(icon_key).draw(canvas, icon_rect, icon_color)?;
+                let chevron_rect =
+                    DipRect::new(lc.right() - cp - 14.0, rect.center_y() - 7.0, 14.0, 14.0);
+                ThemedIcon::stroke("Lucide.ChevronRight").draw(
+                    canvas,
+                    chevron_rect,
+                    chevron_color,
                 )?;
+                let text_x = icon_rect.right() + 8.0;
+                let text_w = (chevron_rect.x - text_x - 8.0).max(0.0);
+                canvas.draw_text(
+                    ctx.tr(title_key),
+                    DipRect::new(text_x, rect.y, text_w, rect.height),
+                    &nav_fmt,
+                    ctx.theme.text_primary,
+                    None,
+                )?;
+                if idx < 2 {
+                    canvas.fill_rect(
+                        DipRect::new(
+                            lc.x + cp,
+                            rect.bottom() + (row_gap - 1.0) * 0.5,
+                            (lc.width - cp * 2.0).max(0.0),
+                            1.0,
+                        ),
+                        ctx.theme.separator,
+                    )?;
+                }
             }
         }
 
@@ -835,6 +903,24 @@ impl NativeView for SettingsWindowView {
                             checked,
                             on_text: None,
                             off_text: None,
+                            state: next_st,
+                            automation_id: id,
+                        };
+                        sw.animate_interaction(
+                            &mut self.motion,
+                            node_id,
+                            checked,
+                            prev_st,
+                            &ctx.theme,
+                            now,
+                        );
+                    }
+                    "Settings.BatteryChargeLimit" => {
+                        let checked = self.snapshot.battery_charge_limit_enabled;
+                        let sw = RectangularSwitch {
+                            checked,
+                            on_text: Some("80%".to_string()),
+                            off_text: Some("100%".to_string()),
                             state: next_st,
                             automation_id: id,
                         };
@@ -1135,6 +1221,29 @@ impl NativeView for SettingsWindowView {
                 );
                 vec![ViewAction::SetLcdOverdrive(next)]
             }
+            "Settings.BatteryChargeLimit" => {
+                self.initialized = true;
+                let prev = self.snapshot.battery_charge_limit_enabled;
+                let next = !prev;
+                self.snapshot.battery_charge_limit_enabled = next;
+                let st = self.state_for("Settings.BatteryChargeLimit", true);
+                let sw = RectangularSwitch {
+                    checked: next,
+                    on_text: Some("80%".to_string()),
+                    off_text: Some("100%".to_string()),
+                    state: st,
+                    automation_id: "Settings.BatteryChargeLimit".to_string(),
+                };
+                sw.animate_interaction(
+                    &mut self.motion,
+                    hash_control_id("Settings.BatteryChargeLimit"),
+                    prev,
+                    st,
+                    &ctx.theme,
+                    now,
+                );
+                vec![ViewAction::SetBatteryChargeLimit(next)]
+            }
             ids::PERSONALIZATION => {
                 if self.embedded_width_dip.is_some() {
                     vec![ViewAction::SelectSettingsSubTab(
@@ -1383,6 +1492,37 @@ mod tests {
         assert_eq!(
             view.motion.switch_visual(nid, false, false, false).target,
             0.0
+        );
+    }
+
+    #[test]
+    fn embedded_settings_hides_nav_links_and_exposes_battery_charge_limit() {
+        let ctx = ViewContext::new(
+            WindowSurfaceId::Settings,
+            ThemeTokens::default(),
+            Locale::EnUs,
+        );
+        let mut view = SettingsWindowView::new(SettingsSnapshot {
+            battery_charge_limit_available: true,
+            battery_charge_limit_enabled: false,
+            can_change_battery_charge_limit: true,
+            ..Default::default()
+        });
+        view.embedded_width_dip = Some(880.0);
+        let frame = view.build_frame(&ctx, 640.0);
+        assert!(frame.find_control(ids::PERSONALIZATION).is_none());
+        assert!(frame.find_control(ids::HOTKEYS).is_none());
+        assert!(frame.find_control(ids::HARDWARE_DIAGNOSTICS).is_none());
+
+        let limit_rect = frame
+            .find_control("Settings.BatteryChargeLimit")
+            .expect("80% Charge Limit toggle")
+            .rect;
+        let pt = DipPoint::new(limit_rect.center_x(), limit_rect.center_y());
+        let _ = view.handle_pointer_down(pt, MouseButton::Left, &ctx);
+        assert_eq!(
+            view.handle_pointer_up(pt, MouseButton::Left, &ctx),
+            vec![ViewAction::SetBatteryChargeLimit(true)]
         );
     }
 }

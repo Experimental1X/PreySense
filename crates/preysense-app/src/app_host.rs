@@ -1011,6 +1011,10 @@ struct DashboardSnapshotFlags {
     cpu_boost_percent: u8,
     gpu_boost_percent: u8,
     fan_controls_enabled: bool,
+    coolboost_supported: bool,
+    coolboost_enabled: bool,
+    battery_charge_limit_available: bool,
+    battery_charge_limit_enabled: bool,
 }
 
 fn read_live_ram_usage() -> (Option<f64>, Option<f64>, Option<u8>) {
@@ -1124,10 +1128,13 @@ fn build_dashboard_snapshot(
         cpu_boost_percent: flags.cpu_boost_percent.min(100),
         gpu_boost_percent: flags.gpu_boost_percent.min(100),
         fan_controls_enabled: flags.fan_controls_enabled,
+        coolboost_supported: flags.coolboost_supported,
+        coolboost_enabled: flags.coolboost_enabled,
+        battery_charge_limit_available: flags.battery_charge_limit_available,
+        battery_charge_limit_enabled: flags.battery_charge_limit_enabled,
         ram_used_gb,
         ram_total_gb,
         ram_percent,
-        ..DashboardSnapshot::default()
     }
 }
 
@@ -3833,7 +3840,7 @@ impl AppRuntimeCore {
         }
 
         let mut pending_gpu_baseline_persist: Option<(i32, bool)> = None;
-        let report = match &mut self.backend {
+        let mut report = match &mut self.backend {
             HardwareBackendSlot::Production { runtime, .. } => {
                 let input = RuntimeDiagnosticsInput {
                     active_performance_mode: Some(active_mode_name),
@@ -4118,6 +4125,37 @@ impl AppRuntimeCore {
         };
         if let Some((baseline, erm4_supported)) = pending_gpu_baseline_persist {
             self.persist_gpu_baseline_if_needed(Some(baseline), Some(erm4_supported));
+        }
+        let drs_fallback = self
+            .last_gpu_capabilities
+            .as_ref()
+            .is_some_and(|c| c.is_drs_fallback_active)
+            || self
+                .gpu_readout
+                .is_some_and(|r| r.is_drs_fallback_active(self.last_dds_status));
+        if drs_fallback
+            && report
+                .gpu_display
+                .current_gpu_mode
+                .as_deref()
+                .is_none_or(|s| s.eq_ignore_ascii_case("Unavailable"))
+        {
+            let tile = self
+                .dashboard_gpu_tile(cfg.session.gpu_mode_preference)
+                .or(self.state.active_gpu_tile)
+                .or_else(|| {
+                    self.gpu_readout
+                        .and_then(|r| r.active_tile(self.last_dds_status))
+                });
+            let label = match tile {
+                Some(GpuModeTile::Auto) => "Auto",
+                Some(GpuModeTile::Optimus) => "Optimus",
+                Some(GpuModeTile::Dgpu) => "dGPU",
+                Some(GpuModeTile::DgpuOnly) => "dGPU Only",
+                Some(GpuModeTile::IgpuOnly) => "iGPU Only",
+                None => "Auto",
+            };
+            report.gpu_display.current_gpu_mode = Some(label.to_string());
         }
         report
     }
@@ -6132,6 +6170,9 @@ impl AppRuntimeCore {
                         });
                         self.sync_open_window_snapshots(WindowSurfaceId::ModeSettings);
                         self.sync_open_window_snapshots(WindowSurfaceId::FanCurve);
+                        if self.windows.is_visible(WindowSurfaceId::Dashboard) {
+                            self.sync_open_window_snapshots(WindowSurfaceId::Dashboard);
+                        }
                         if self.windows.is_visible(WindowSurfaceId::TuningSettings) {
                             self.sync_open_window_snapshots(WindowSurfaceId::TuningSettings);
                         }
@@ -6145,6 +6186,9 @@ impl AppRuntimeCore {
                             .warn(&format!("CoolBoost update failed: {err}"));
                         self.sync_open_window_snapshots(WindowSurfaceId::ModeSettings);
                         self.sync_open_window_snapshots(WindowSurfaceId::FanCurve);
+                        if self.windows.is_visible(WindowSurfaceId::Dashboard) {
+                            self.sync_open_window_snapshots(WindowSurfaceId::Dashboard);
+                        }
                         if self.windows.is_visible(WindowSurfaceId::TuningSettings) {
                             self.sync_open_window_snapshots(WindowSurfaceId::TuningSettings);
                         }
@@ -8396,6 +8440,30 @@ impl AppRuntimeCore {
                     self.sync_open_window_snapshots(WindowSurfaceId::ModeSettings);
                 }
                 if let Some(dash) = self.windows.dashboard.as_ref() {
+                    let coolboost_supported = match &self.backend {
+                        HardwareBackendSlot::Production { runtime, .. } => {
+                            self.cool_boost_supported.unwrap_or_else(|| {
+                                runtime
+                                    .coordinator()
+                                    .backend()
+                                    .config()
+                                    .cool_boost_supported
+                            })
+                        }
+                        HardwareBackendSlot::Simulator(_) => true,
+                    };
+                    let coolboost_enabled = self
+                        .pending_cool_boost
+                        .or_else(|| cfg.profiles.cool_boost_enabled.as_option().copied())
+                        .unwrap_or(false);
+                    let charge_limit_available = self.has_live_battery()
+                        || matches!(
+                            self.last_battery_cal_status,
+                            Some((_, state)) if state != RuntimeCapabilityState::Unavailable
+                        );
+                    let charge_limit_enabled = self
+                        .pending_charge_limit
+                        .unwrap_or(cfg.battery.charge_limit_enabled);
                     let fan = &cfg
                         .profiles
                         .mode(mode_config_key(self.state.active_mode))
@@ -8445,6 +8513,10 @@ impl AppRuntimeCore {
                             cpu_boost_percent,
                             gpu_boost_percent,
                             fan_controls_enabled: !legacy_turbo_fans_owned,
+                            coolboost_supported,
+                            coolboost_enabled,
+                            battery_charge_limit_available: charge_limit_available,
+                            battery_charge_limit_enabled: charge_limit_enabled,
                         },
                     );
                     if let Some(summary) = self.display_summary.as_ref() {
@@ -9353,10 +9425,29 @@ impl AppRuntimeCore {
         self.sync_open_window_snapshots(WindowSurfaceId::Diagnostics);
     }
 
+    fn has_live_battery(&self) -> bool {
+        let t = self.state.latest_telemetry.as_ref();
+        let d = self.last_battery_details.as_ref();
+        let ec = self.last_battery_ec.as_ref();
+        let has_pct = t
+            .and_then(|s| s.battery.percent.value)
+            .is_some_and(|v| v.is_finite());
+        d.is_some_and(|x| x.has_battery)
+            || has_pct
+            || d.and_then(|x| x.voltage_mv).is_some()
+            || ec.and_then(|x| x.voltage_mv).is_some()
+            || d.and_then(|x| x.full_charge_mwh).is_some()
+    }
+
     fn build_settings_snapshot(
         &self,
         cfg: &preysense_config::schema::PreySenseConfigV5,
     ) -> SettingsSnapshot {
+        let charge_limit_available = self.has_live_battery()
+            || matches!(
+                self.last_battery_cal_status,
+                Some((_, state)) if state != RuntimeCapabilityState::Unavailable
+            );
         SettingsSnapshot {
             run_on_startup: self.run_on_startup,
             can_change_run_on_startup: !cfg!(feature = "experimental"),
@@ -9375,6 +9466,11 @@ impl AppRuntimeCore {
             lcd_overdrive_enabled: self
                 .pending_lcd_overdrive
                 .unwrap_or(cfg.display.lcd_overdrive_enabled),
+            battery_charge_limit_available: charge_limit_available,
+            battery_charge_limit_enabled: self
+                .pending_charge_limit
+                .unwrap_or(cfg.battery.charge_limit_enabled),
+            can_change_battery_charge_limit: charge_limit_available,
             debug_logging_enabled: cfg.general.debug_logging,
         }
     }
@@ -10192,6 +10288,9 @@ impl AppRuntimeCore {
                     });
                     self.sync_open_window_snapshots(WindowSurfaceId::Settings);
                     self.sync_open_window_snapshots(WindowSurfaceId::Battery);
+                    if self.windows.is_visible(WindowSurfaceId::Dashboard) {
+                        self.sync_open_window_snapshots(WindowSurfaceId::Dashboard);
+                    }
                 }
             }
             ViewAction::SetUsbChargingCutoff(percent) => {
@@ -10232,6 +10331,9 @@ impl AppRuntimeCore {
                     });
                     self.sync_open_window_snapshots(WindowSurfaceId::Settings);
                     self.sync_open_window_snapshots(WindowSurfaceId::Battery);
+                    if self.windows.is_visible(WindowSurfaceId::Dashboard) {
+                        self.sync_open_window_snapshots(WindowSurfaceId::Dashboard);
+                    }
                 }
             }
             action @ (ViewAction::SetUpdateCheckFrequency(_)
@@ -11398,6 +11500,9 @@ impl AppRuntimeCore {
                         HardwareCommand::Fan(FanCommand::SetCoolBoost(enabled)),
                         Some("cool_boost"),
                     );
+                    if self.windows.is_visible(WindowSurfaceId::Dashboard) {
+                        self.sync_open_window_snapshots(WindowSurfaceId::Dashboard);
+                    }
                 }
             }
             HwViewAction::SetFanHysteresis(c) => {
@@ -16633,6 +16738,10 @@ mod tests {
                 cpu_boost_percent: 50,
                 gpu_boost_percent: 50,
                 fan_controls_enabled: true,
+                coolboost_supported: false,
+                coolboost_enabled: false,
+                battery_charge_limit_available: false,
+                battery_charge_limit_enabled: false,
             },
         );
         assert!(!dash_snap.available_modes.contains(&PowerMode::Performance));
@@ -18515,6 +18624,28 @@ mod tests {
             );
             assert!(!v.tuning.unsaved_draft);
         });
+
+        core.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diagnostics_populates_gpu_mode_from_drs_fallback_and_battery_limit_available() {
+        let (mut core, dir) = simulated_test_core("diag_drs_gpu_mode");
+        let fixed_optimus = preysense_core::gpu_switch::GpuDisplayReadout {
+            nvidia_adapter_present: true,
+            dds_installed: false,
+            drs_available: true,
+            drs_preference: Some(preysense_core::gpu_switch::DrsGpuPreference::Dgpu),
+            ..Default::default()
+        };
+        core.apply_gpu_readout(fixed_optimus);
+        core.state.active_mux_mode = None;
+        let report = core.build_diagnostics_report();
+        assert_eq!(report.gpu_display.current_gpu_mode.as_deref(), Some("dGPU"));
+
+        let snap = core.build_settings_snapshot(&core.store.shared_snapshot());
+        assert!(snap.battery_charge_limit_available);
 
         core.shutdown();
         let _ = fs::remove_dir_all(&dir);
