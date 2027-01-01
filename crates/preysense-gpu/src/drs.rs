@@ -227,20 +227,28 @@ impl WindowsNvapiDrsSession {
         let restore_ptr = query(NVAPI_ID_DRS_RESTORE_PROFILE_DEFAULT_SETTING)
             .ok_or("NvAPI_DRS_RestoreProfileDefaultSetting export unavailable.")?;
 
-        // SAFETY: All function pointers were resolved by documented NVAPI interface IDs.
+        // SAFETY: Non-null pointer returned by `nvapi_QueryInterface` for `NVAPI_ID_INITIALIZE` matching `fn() -> i32`.
         let fn_init: unsafe extern "C" fn() -> i32 = unsafe { std::mem::transmute(init_ptr) };
+        // SAFETY: Non-null pointer returned by `nvapi_QueryInterface` for `NVAPI_ID_DRS_CREATE_SESSION` matching `fn(*mut usize) -> i32`.
         let fn_create: unsafe extern "C" fn(*mut usize) -> i32 =
             unsafe { std::mem::transmute(create_ptr) };
+        // SAFETY: Non-null pointer returned by `nvapi_QueryInterface` for `NVAPI_ID_DRS_DESTROY_SESSION` matching `fn(usize) -> i32`.
         let fn_destroy: unsafe extern "C" fn(usize) -> i32 =
             unsafe { std::mem::transmute(destroy_ptr) };
+        // SAFETY: Non-null pointer returned by `nvapi_QueryInterface` for `NVAPI_ID_DRS_LOAD_SETTINGS` matching `fn(usize) -> i32`.
         let fn_load: unsafe extern "C" fn(usize) -> i32 = unsafe { std::mem::transmute(load_ptr) };
+        // SAFETY: Non-null pointer returned by `nvapi_QueryInterface` for `NVAPI_ID_DRS_SAVE_SETTINGS` matching `fn(usize) -> i32`.
         let fn_save: unsafe extern "C" fn(usize) -> i32 = unsafe { std::mem::transmute(save_ptr) };
+        // SAFETY: Non-null pointer returned by `nvapi_QueryInterface` for `NVAPI_ID_DRS_GET_BASE_PROFILE` matching `fn(usize, *mut usize) -> i32`.
         let fn_get_base: unsafe extern "C" fn(usize, *mut usize) -> i32 =
             unsafe { std::mem::transmute(base_ptr) };
+        // SAFETY: Non-null pointer returned by `nvapi_QueryInterface` for `NVAPI_ID_DRS_GET_SETTING` matching `fn(usize, usize, u32, *mut NvDrsSetting) -> i32`.
         let fn_get_setting: unsafe extern "C" fn(usize, usize, u32, *mut NvDrsSetting) -> i32 =
             unsafe { std::mem::transmute(get_ptr) };
+        // SAFETY: Non-null pointer returned by `nvapi_QueryInterface` for `NVAPI_ID_DRS_SET_SETTING` matching `fn(usize, usize, *mut NvDrsSetting) -> i32`.
         let fn_set_setting: unsafe extern "C" fn(usize, usize, *mut NvDrsSetting) -> i32 =
             unsafe { std::mem::transmute(set_ptr) };
+        // SAFETY: Non-null pointer returned by `nvapi_QueryInterface` for `NVAPI_ID_DRS_RESTORE_PROFILE_DEFAULT_SETTING` matching `fn(usize, usize, u32) -> i32`.
         let fn_restore_default: unsafe extern "C" fn(usize, usize, u32) -> i32 =
             unsafe { std::mem::transmute(restore_ptr) };
 
