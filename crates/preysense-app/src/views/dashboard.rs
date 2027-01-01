@@ -3355,11 +3355,16 @@ impl NativeView for DashboardView {
             ));
             next_id += 1;
 
+            let details_rect = if layout.battery_charge_limit_rect.is_some() {
+                DipRect::new(br.x, br.y + 38.0, br.width, (br.height - 38.0).max(0.0))
+            } else {
+                br
+            };
             frame.controls.push(ControlRecord::button(
                 next_id,
                 ids::BATTERY_DETAILS,
                 ctx.tr(StringKey::Battery_Information),
-                br,
+                details_rect,
                 true,
             ));
             next_id += 1;
@@ -4550,11 +4555,22 @@ impl NativeView for DashboardView {
                 ctx,
             );
         }
+        let (_, layout) = self.compute_layout(ctx, ctx.max_work_height_dip);
         let frame = self.build_frame(ctx, ctx.max_work_height_dip);
         let next = frame
             .hit_control(pt)
             .filter(|c| c.is_enabled)
-            .map(|c| c.automation_id.clone());
+            .map(|c| c.automation_id.clone())
+            .or_else(|| {
+                (!self.refresh_dropdown_open && !self.display_dropdown_open)
+                    .then(|| {
+                        layout
+                            .battery_rect
+                            .filter(|r| r.contains(pt))
+                            .map(|_| ids::BATTERY_DETAILS.to_string())
+                    })
+                    .flatten()
+            });
         if next != self.hovered_id {
             let now = Instant::now();
             let prev = self.hovered_id.clone();
@@ -4616,7 +4632,17 @@ impl NativeView for DashboardView {
         let hit_id = frame
             .hit_control(pt)
             .filter(|c| c.is_enabled)
-            .map(|c| c.automation_id.clone());
+            .map(|c| c.automation_id.clone())
+            .or_else(|| {
+                (!self.refresh_dropdown_open && !self.display_dropdown_open)
+                    .then(|| {
+                        layout
+                            .battery_rect
+                            .filter(|r| r.contains(pt))
+                            .map(|_| ids::BATTERY_DETAILS.to_string())
+                    })
+                    .flatten()
+            });
         if let Some(ref id) = hit_id {
             if (id == FAN_CPU_SLIDER_ID || id == FAN_GPU_SLIDER_ID)
                 && let Some(track) = self.slider_rect_for_id(id, &layout)
@@ -4702,14 +4728,28 @@ impl NativeView for DashboardView {
             return Vec::new();
         }
         let frame = self.build_frame(ctx, ctx.max_work_height_dip);
-        let Some(hit) = frame.hit_control(pt) else {
+        let hit_id = frame
+            .hit_control(pt)
+            .filter(|c| c.is_enabled)
+            .map(|c| c.automation_id.clone())
+            .or_else(|| {
+                (!self.refresh_dropdown_open && !self.display_dropdown_open)
+                    .then(|| {
+                        layout
+                            .battery_rect
+                            .filter(|r| r.contains(pt))
+                            .map(|_| ids::BATTERY_DETAILS.to_string())
+                    })
+                    .flatten()
+            });
+        let Some(hit_id) = hit_id else {
             self.refresh_dropdown_open = false;
             self.display_dropdown_open = false;
             self.popup
                 .dismiss(&mut self.motion, DASHBOARD_POPUP_NODE_BASE, Instant::now());
             return Vec::new();
         };
-        if pressed.as_deref() != Some(hit.automation_id.as_str()) || !hit.is_enabled {
+        if pressed.as_deref() != Some(hit_id.as_str()) {
             self.refresh_dropdown_open = false;
             self.display_dropdown_open = false;
             self.popup
@@ -4717,7 +4757,7 @@ impl NativeView for DashboardView {
             return Vec::new();
         }
 
-        let id = hit.automation_id.as_str();
+        let id = hit_id.as_str();
         if let Some(idx_str) = id.strip_prefix("Dashboard.RefreshRate.Item.") {
             self.refresh_dropdown_open = false;
             self.popup
