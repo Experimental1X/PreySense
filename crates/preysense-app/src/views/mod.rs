@@ -46,7 +46,7 @@ mod tests {
         let cases = [
             ViewCase {
                 id: WindowSurfaceId::Dashboard,
-                width_dip: 500,
+                width_dip: 1080,
                 show_in_taskbar: true,
                 automation_id: "Dashboard.Window",
                 view: Box::new(DashboardView::default()),

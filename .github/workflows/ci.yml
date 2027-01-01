@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, 'experimental/**']
+    branches: [main, 'experimental/**', 'feat/predatorsense-v5-ui']
     paths-ignore:
       - 'docs/releases/**'
       - 'docs/developer/**'

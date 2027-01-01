@@ -68,12 +68,12 @@ pub const ALL_WINDOW_SURFACES: &[WindowSurfaceSpec] = &[
         id: WindowSurfaceId::Dashboard,
         automation_id: "Dashboard.Window",
         group: WindowGroup::GroupA,
-        width_dip: 500,
-        min_width_dip: None,
-        max_width_dip: None,
-        height_dip: None,
-        max_height_dip: None,
-        size_policy: SizePolicy::ContentHeight,
+        width_dip: 1080,
+        min_width_dip: Some(880),
+        max_width_dip: Some(1080),
+        height_dip: Some(680),
+        max_height_dip: Some(680),
+        size_policy: SizePolicy::FixedViewport,
         is_primary_subwindow: false,
         show_in_taskbar: true,
         has_inset_footer: false,
@@ -392,7 +392,8 @@ mod tests {
         assert_eq!(spec_for(WindowSurfaceId::Keyboard).width_dip, 940);
         assert_eq!(spec_for(WindowSurfaceId::Games).width_dip, 920);
         assert_eq!(spec_for(WindowSurfaceId::QuickGaming).width_dip, 576);
-        assert_eq!(spec_for(WindowSurfaceId::Dashboard).width_dip, 500);
+        assert_eq!(spec_for(WindowSurfaceId::Dashboard).width_dip, 1080);
+        assert_eq!(spec_for(WindowSurfaceId::Dashboard).height_dip, Some(680));
         assert_eq!(spec_for(WindowSurfaceId::Battery).width_dip, 450);
         assert_eq!(spec_for(WindowSurfaceId::FanCurve).width_dip, 560);
         assert_eq!(spec_for(WindowSurfaceId::ModeSettings).width_dip, 1056);

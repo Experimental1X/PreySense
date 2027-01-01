@@ -7,8 +7,8 @@ use std::time::Instant;
 
 use preysense_config::themes::ApplicationPalette;
 use preysense_contracts::{
-    ApplicationTheme, GpuModeTile, ModeKeyBehavior, PowerMode, RuntimeCapabilityState,
-    TemperatureUnit, UpdateCheckFrequency,
+    ApplicationTheme, FanControlMode, GpuModeTile, ModeKeyBehavior, PowerMode,
+    RuntimeCapabilityState, TemperatureUnit, UpdateCheckFrequency,
 };
 use preysense_i18n::{Locale, StringKey};
 use preysense_platform::windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
@@ -62,11 +62,17 @@ pub mod vk {
 pub enum ViewAction {
     // Lifecycle
     CloseWindow(WindowSurfaceId),
+    MinimizeWindow(WindowSurfaceId),
     OpenWindow(WindowSurfaceId),
     QuitApplication,
 
     // Dashboard
     SetPowerMode(PowerMode),
+    SetFanControlMode(FanControlMode),
+    SetFanBoostPercent {
+        cpu: u8,
+        gpu: u8,
+    },
     SetGpuMuxMode(GpuModeTile),
     SetAutoRefreshRate(bool),
     SelectDisplay(String),
@@ -155,6 +161,7 @@ pub struct ViewContext {
     pub spec: &'static WindowSurfaceSpec,
     pub reduced_motion: bool,
     pub app_version: &'static str,
+    pub max_work_width_dip: f32,
     pub max_work_height_dip: f32,
 }
 
@@ -167,6 +174,7 @@ impl ViewContext {
             spec: spec_for(surface),
             reduced_motion: false,
             app_version: preysense_defs::APP_VERSION,
+            max_work_width_dip: 1920.0,
             max_work_height_dip: 900.0,
         }
     }
@@ -594,7 +602,8 @@ pub(crate) fn pointer_or_primary_work_area() -> Option<PxRect> {
     let mut pt = POINT::default();
     // SAFETY: Queries current desktop cursor position into stack-allocated `POINT`.
     if unsafe { GetCursorPos(&mut pt).is_ok() } {
-        return monitor_work_area_for_point(PxPoint { x: pt.x, y: pt.y }).or_else(primary_work_area);
+        return monitor_work_area_for_point(PxPoint { x: pt.x, y: pt.y })
+            .or_else(primary_work_area);
     }
     primary_work_area()
 }
@@ -717,7 +726,9 @@ fn cursor_for_view<V: NativeView + ?Sized>(state: &SharedViewState<V>, pt: DipPo
         .last_frame
         .as_ref()
         .and_then(|f| f.hit_control(pt))
-        .map_or(CursorKind::Arrow, |c| cursor_for_control(c.kind, c.is_enabled))
+        .map_or(CursorKind::Arrow, |c| {
+            cursor_for_control(c.kind, c.is_enabled)
+        })
 }
 
 /// Core retained-mode native view contract implemented by all 10 Group-1 windows.
@@ -1088,7 +1099,9 @@ impl WindowEventHandler for NativeViewHandler {
         let Ok(mut state) = self.shared.try_lock() else {
             return false;
         };
-        if !state.transition.is_exiting && let Some(action) = state.view.handle_alt_key_down(vk) {
+        if !state.transition.is_exiting
+            && let Some(action) = state.view.handle_alt_key_down(vk)
+        {
             state.actions.push(action);
             invalidate_all(host.hwnd());
             return true;
@@ -1135,10 +1148,12 @@ impl WindowEventHandler for NativeViewHandler {
                     f64::from(state.transition.window_alpha),
                     state.ctx.spec.id == WindowSurfaceId::ModeToast,
                 );
-                let max_h = monitor_work_area_for_window(host.hwnd())
+                let work_dip = monitor_work_area_for_window(host.hwnd())
                     .or_else(primary_work_area)
-                    .map(|w| work_area_max_dip(w, dpi, 16.0).height)
-                    .unwrap_or(900.0);
+                    .map(|w| work_area_max_dip(w, dpi, 16.0));
+                let max_w = work_dip.map(|d| d.width).unwrap_or(1920.0);
+                let max_h = work_dip.map(|d| d.height).unwrap_or(900.0);
+                state.ctx.max_work_width_dip = max_w;
                 state.ctx.max_work_height_dip = max_h;
                 if state.last_frame.is_none() {
                     let frame = state.view.build_frame(&state.ctx, max_h);
@@ -1149,10 +1164,12 @@ impl WindowEventHandler for NativeViewHandler {
             }
             WindowEvent::DpiChanged { dpi } => {
                 state.ctx.dpi = dpi;
-                let max_h = monitor_work_area_for_window(host.hwnd())
+                let work_dip = monitor_work_area_for_window(host.hwnd())
                     .or_else(primary_work_area)
-                    .map(|w| work_area_max_dip(w, dpi, 16.0).height)
-                    .unwrap_or(900.0);
+                    .map(|w| work_area_max_dip(w, dpi, 16.0));
+                let max_w = work_dip.map(|d| d.width).unwrap_or(1920.0);
+                let max_h = work_dip.map(|d| d.height).unwrap_or(900.0);
+                state.ctx.max_work_width_dip = max_w;
                 state.ctx.max_work_height_dip = max_h;
                 let frame = state.view.build_frame(&state.ctx, max_h);
                 let win_size = frame.window_size;
@@ -1387,10 +1404,12 @@ impl WindowEventHandler for NativeViewHandler {
             }
             WindowEvent::Paint { size_px, dpi } => {
                 state.ctx.dpi = dpi;
-                let max_h = monitor_work_area_for_window(host.hwnd())
+                let work_dip = monitor_work_area_for_window(host.hwnd())
                     .or_else(primary_work_area)
-                    .map(|w| work_area_max_dip(w, dpi, 16.0).height)
-                    .unwrap_or(900.0);
+                    .map(|w| work_area_max_dip(w, dpi, 16.0));
+                let max_w = work_dip.map(|d| d.width).unwrap_or(1920.0);
+                let max_h = work_dip.map(|d| d.height).unwrap_or(900.0);
+                state.ctx.max_work_width_dip = max_w;
                 state.ctx.max_work_height_dip = max_h;
                 let frame = state.view.build_frame(&state.ctx, max_h);
                 let backdrop = state.ctx.theme.window_backdrop();
@@ -1407,10 +1426,8 @@ impl WindowEventHandler for NativeViewHandler {
                 let tr = state.transition;
                 let content_alpha =
                     transition_content_alpha(transparent, tr.window_alpha, tr.is_exiting);
-                let clear = fade_clear_color(
-                    host.backdrop_clear_color(&state.ctx.theme),
-                    content_alpha,
-                );
+                let clear =
+                    fade_clear_color(host.backdrop_clear_color(&state.ctx.theme), content_alpha);
                 let bounds = DipRect::new(
                     0.0,
                     0.0,
@@ -1673,7 +1690,13 @@ fn sync_uia_from_hwnd<V: NativeView + ?Sized>(host: &WindowHost, state: &SharedV
     } else {
         PxPoint { x: 0, y: 0 }
     };
-    let digest = compute_uia_digest(frame, state.ctx.spec, origin, state.ctx.dpi, state.uia_focus);
+    let digest = compute_uia_digest(
+        frame,
+        state.ctx.spec,
+        origin,
+        state.ctx.dpi,
+        state.uia_focus,
+    );
     if state.last_uia_digest.get() == Some(digest) {
         return;
     }
@@ -1725,11 +1748,11 @@ impl<V: NativeView> NativeViewWindow<V> {
                 enter_needs_rebase: false,
                 pending_close: false,
                 theme_dirty: false,
-            caret_blink_deadline: None,
-            last_scrollbar_track: None,
-            scrollbar_hovered: false,
-            #[cfg(test)]
-            ignore_os_reduced_motion: false,
+                caret_blink_deadline: None,
+                last_scrollbar_track: None,
+                scrollbar_hovered: false,
+                #[cfg(test)]
+                ignore_os_reduced_motion: false,
             })),
             hwnd: None,
         }
@@ -1968,9 +1991,11 @@ impl<V: NativeView> NativeViewWindow<V> {
                 let Ok(mut state) = self.shared.lock() else {
                     return false;
                 };
-                let max_h = primary_work_area()
-                    .map(|w| work_area_max_dip(w, state.ctx.dpi, 16.0).height)
-                    .unwrap_or(900.0);
+                let work_dip =
+                    primary_work_area().map(|w| work_area_max_dip(w, state.ctx.dpi, 16.0));
+                let max_w = work_dip.map(|d| d.width).unwrap_or(1920.0);
+                let max_h = work_dip.map(|d| d.height).unwrap_or(900.0);
+                state.ctx.max_work_width_dip = max_w;
                 state.ctx.max_work_height_dip = max_h;
                 let spec = state.ctx.spec;
                 let init_frame = state.view.build_frame(&state.ctx, max_h);
@@ -1978,7 +2003,10 @@ impl<V: NativeView> NativeViewWindow<V> {
                     title: state.view.title(&state.ctx),
                     width_dip: init_frame.window_size.width,
                     height_dip: init_frame.window_size.height,
-                    min_width_dip: spec.min_width_dip.unwrap_or(spec.width_dip) as f32,
+                    min_width_dip: init_frame
+                        .window_size
+                        .width
+                        .min(spec.min_width_dip.unwrap_or(spec.width_dip) as f32),
                     max_width_dip: spec.max_width_dip.unwrap_or(1400) as f32,
                     max_height_dip: spec.max_height_dip.unwrap_or(1200) as f32,
                     backdrop: state.ctx.theme.window_backdrop(),
@@ -2002,11 +2030,15 @@ impl<V: NativeView> NativeViewWindow<V> {
             {
                 let is_toast = state.ctx.spec.id == WindowSurfaceId::ModeToast;
                 let live_dpi = dpi_for_window(hwnd);
-                let max_h = work_area_max_dip(work, live_dpi, 16.0).height;
+                let work_dip = work_area_max_dip(work, live_dpi, 16.0);
+                let max_w = work_dip.width;
+                let max_h = work_dip.height;
                 let reuse_init = state.ctx.dpi == live_dpi
+                    && (state.ctx.max_work_width_dip - max_w).abs() <= 0.5
                     && (state.ctx.max_work_height_dip - max_h).abs() <= 0.5
                     && state.last_frame.is_some();
                 state.ctx.dpi = live_dpi;
+                state.ctx.max_work_width_dip = max_w;
                 state.ctx.max_work_height_dip = max_h;
                 let px = if reuse_init {
                     live_dpi.dip_to_px_size(state.last_frame.as_ref().unwrap().window_size)
@@ -2107,7 +2139,10 @@ impl<V: NativeView> NativeViewWindow<V> {
                 let dpi = dpi_for_window(hwnd);
                 state.ctx.dpi = dpi;
                 let reshow_pos = if let Some(w) = work {
-                    let max_h = work_area_max_dip(w, dpi, 16.0).height;
+                    let work_dip = work_area_max_dip(w, dpi, 16.0);
+                    let max_w = work_dip.width;
+                    let max_h = work_dip.height;
+                    state.ctx.max_work_width_dip = max_w;
                     state.ctx.max_work_height_dip = max_h;
                     let frame = state.view.build_frame(&state.ctx, max_h);
                     let px = dpi.dip_to_px_size(frame.window_size);
@@ -2135,8 +2170,14 @@ impl<V: NativeView> NativeViewWindow<V> {
                 set_theme_for_hwnd(hwnd, bg, is_light, backdrop);
             }
             if let Some((px, w, last_auto_pos, force_recenter)) = reshow_pos {
-                let new_auto =
-                    apply_content_resize_pos(hwnd, px, Some(w), last_auto_pos, force_recenter, is_toast);
+                let new_auto = apply_content_resize_pos(
+                    hwnd,
+                    px,
+                    Some(w),
+                    last_auto_pos,
+                    force_recenter,
+                    is_toast,
+                );
                 if let Ok(mut state) = self.shared.lock() {
                     state.last_auto_pos = new_auto;
                 }
@@ -2833,7 +2874,7 @@ mod tests {
                 enter_needs_rebase: false,
                 pending_close: false,
                 theme_dirty: false,
-            caret_blink_deadline: None,
+                caret_blink_deadline: None,
                 last_scrollbar_track: None,
                 scrollbar_hovered: false,
                 ignore_os_reduced_motion: false,
@@ -2868,7 +2909,7 @@ mod tests {
                 enter_needs_rebase: false,
                 pending_close: false,
                 theme_dirty: false,
-            caret_blink_deadline: None,
+                caret_blink_deadline: None,
                 last_scrollbar_track: None,
                 scrollbar_hovered: false,
                 ignore_os_reduced_motion: false,
@@ -2907,7 +2948,10 @@ mod tests {
         let mid = scrollbar_expand_value(&motion, SHARED_SCROLLBAR_NODE_ID, true);
         assert!(mid > 0.3 && mid < 1.0);
         let _ = motion.tick(t0 + preysense_ui::motion::DURATION_HOVER);
-        assert_eq!(scrollbar_expand_value(&motion, SHARED_SCROLLBAR_NODE_ID, true), 1.0);
+        assert_eq!(
+            scrollbar_expand_value(&motion, SHARED_SCROLLBAR_NODE_ID, true),
+            1.0
+        );
         assert!(motion.is_idle());
 
         motion.set_animations_allowed(false);
@@ -2917,7 +2961,10 @@ mod tests {
             false,
             t0 + std::time::Duration::from_millis(200),
         );
-        assert_eq!(scrollbar_expand_value(&motion, SHARED_SCROLLBAR_NODE_ID, false), 0.0);
+        assert_eq!(
+            scrollbar_expand_value(&motion, SHARED_SCROLLBAR_NODE_ID, false),
+            0.0
+        );
         assert!(motion.is_idle());
     }
 
@@ -2980,16 +3027,46 @@ mod tests {
 
     #[test]
     fn cursor_for_control_maps_buttons_dropdowns_and_edits() {
-        assert_eq!(cursor_for_control(UiaControlKind::Button, true), CursorKind::Hand);
-        assert_eq!(cursor_for_control(UiaControlKind::ComboBox, true), CursorKind::Hand);
-        assert_eq!(cursor_for_control(UiaControlKind::ListItem, true), CursorKind::Hand);
-        assert_eq!(cursor_for_control(UiaControlKind::Edit, true), CursorKind::IBeam);
-        assert_eq!(cursor_for_control(UiaControlKind::PasswordEdit, true), CursorKind::IBeam);
-        assert_eq!(cursor_for_control(UiaControlKind::Text, true), CursorKind::Arrow);
-        assert_eq!(cursor_for_control(UiaControlKind::Group, true), CursorKind::Arrow);
-        assert_eq!(cursor_for_control(UiaControlKind::Button, false), CursorKind::Arrow);
-        assert_eq!(cursor_for_control(UiaControlKind::ComboBox, false), CursorKind::Arrow);
-        assert_eq!(cursor_for_control(UiaControlKind::Edit, false), CursorKind::Arrow);
+        assert_eq!(
+            cursor_for_control(UiaControlKind::Button, true),
+            CursorKind::Hand
+        );
+        assert_eq!(
+            cursor_for_control(UiaControlKind::ComboBox, true),
+            CursorKind::Hand
+        );
+        assert_eq!(
+            cursor_for_control(UiaControlKind::ListItem, true),
+            CursorKind::Hand
+        );
+        assert_eq!(
+            cursor_for_control(UiaControlKind::Edit, true),
+            CursorKind::IBeam
+        );
+        assert_eq!(
+            cursor_for_control(UiaControlKind::PasswordEdit, true),
+            CursorKind::IBeam
+        );
+        assert_eq!(
+            cursor_for_control(UiaControlKind::Text, true),
+            CursorKind::Arrow
+        );
+        assert_eq!(
+            cursor_for_control(UiaControlKind::Group, true),
+            CursorKind::Arrow
+        );
+        assert_eq!(
+            cursor_for_control(UiaControlKind::Button, false),
+            CursorKind::Arrow
+        );
+        assert_eq!(
+            cursor_for_control(UiaControlKind::ComboBox, false),
+            CursorKind::Arrow
+        );
+        assert_eq!(
+            cursor_for_control(UiaControlKind::Edit, false),
+            CursorKind::Arrow
+        );
     }
 
     #[test]

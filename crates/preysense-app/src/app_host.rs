@@ -1002,6 +1002,10 @@ struct DashboardSnapshotFlags {
     usb_c_pd_active: bool,
     battery_is_charging: Option<bool>,
     battery_is_discharging: Option<bool>,
+    fan_mode: preysense_contracts::FanControlMode,
+    cpu_boost_percent: u8,
+    gpu_boost_percent: u8,
+    fan_controls_enabled: bool,
 }
 
 fn build_dashboard_snapshot(
@@ -1093,6 +1097,10 @@ fn build_dashboard_snapshot(
             .pending_refresh_rate_hz
             .or(accepted_refresh_rate_hz)
             .or_else(|| disp.and_then(|d| d.current_refresh_hz)),
+        fan_mode: flags.fan_mode,
+        cpu_boost_percent: flags.cpu_boost_percent.min(100),
+        gpu_boost_percent: flags.gpu_boost_percent.min(100),
+        fan_controls_enabled: flags.fan_controls_enabled,
         ..DashboardSnapshot::default()
     }
 }
@@ -8198,6 +8206,33 @@ impl AppRuntimeCore {
                     self.sync_open_window_snapshots(WindowSurfaceId::ModeSettings);
                 }
                 if let Some(dash) = self.windows.dashboard.as_ref() {
+                    let fan = &cfg
+                        .profiles
+                        .mode(mode_config_key(self.state.active_mode))
+                        .fan;
+                    let legacy_turbo_fans_owned = self.state.active_mode == PowerMode::Turbo
+                        && matches!(
+                            &self.backend,
+                            HardwareBackendSlot::Production { runtime, .. }
+                                if runtime.is_legacy_mode_fallback_active()
+                        );
+                    let fan_mode = if legacy_turbo_fans_owned {
+                        preysense_contracts::FanControlMode::Max
+                    } else {
+                        fan.control_mode
+                    };
+                    let cpu_boost_percent = fan
+                        .wmi_cpu_boost_percent
+                        .as_option()
+                        .copied()
+                        .unwrap_or(50)
+                        .min(100) as u8;
+                    let gpu_boost_percent = fan
+                        .wmi_gpu_boost_percent
+                        .as_option()
+                        .copied()
+                        .unwrap_or(50)
+                        .min(100) as u8;
                     let mut snap = build_dashboard_snapshot(
                         &self.state,
                         &self.supported_modes,
@@ -8216,6 +8251,10 @@ impl AppRuntimeCore {
                                 .last_battery_details
                                 .as_ref()
                                 .and_then(|d| d.is_discharging),
+                            fan_mode,
+                            cpu_boost_percent,
+                            gpu_boost_percent,
+                            fan_controls_enabled: !legacy_turbo_fans_owned,
                         },
                     );
                     if let Some(summary) = self.display_summary.as_ref() {
@@ -9462,9 +9501,11 @@ impl AppRuntimeCore {
             self.pending_capture_cmd = Some(None);
         }
         match action {
-            ViewAction::CloseWindow(WindowSurfaceId::Dashboard) => {
+            ViewAction::CloseWindow(WindowSurfaceId::Dashboard)
+            | ViewAction::MinimizeWindow(WindowSurfaceId::Dashboard) => {
                 self.hide_dashboard();
             }
+            ViewAction::MinimizeWindow(_) => {}
             ViewAction::CloseWindow(id) => {
                 if id == WindowSurfaceId::Hotkeys && self.recording_hotkey.take().is_some() {
                     self.pending_capture_cmd = Some(None);
@@ -9490,6 +9531,65 @@ impl AppRuntimeCore {
             }
             ViewAction::SetPowerMode(mode) => {
                 self.request_manual_mode(mode, self.live_mode_power_source());
+            }
+            ViewAction::SetFanControlMode(mode) => {
+                let active_mode = self.state.active_mode;
+                let key = mode_config_key(active_mode);
+                if mode == preysense_contracts::FanControlMode::Custom {
+                    let (_, method, _, profile, cpu_boost, gpu_boost) =
+                        self.build_active_fan_profile_spec(active_mode);
+                    let has_curve_authority = match &self.backend {
+                        HardwareBackendSlot::Production { runtime, .. } => {
+                            runtime.has_complete_custom_fan_authority()
+                        }
+                        HardwareBackendSlot::Simulator(_) => false,
+                    };
+                    let has_saved_curve = match method {
+                        preysense_contracts::FanControlMethod::Software => {
+                            !profile.software_cooling_points.is_empty()
+                        }
+                        preysense_contracts::FanControlMethod::NativeEc => profile
+                            .native_stages
+                            .as_ref()
+                            .is_some_and(|s| !s.is_empty()),
+                    };
+                    if has_curve_authority && !has_saved_curve {
+                        self.open_window(WindowSurfaceId::ModeSettings);
+                        return false;
+                    }
+                    if !has_curve_authority && cpu_boost.is_none() && gpu_boost.is_none() {
+                        let _ = self.store.mark_dirty_update(Instant::now(), |cfg| {
+                            let fan = &mut cfg.profiles.mode_mut(key).fan;
+                            fan.wmi_cpu_boost_percent = SparseOverride::Value(50);
+                            fan.wmi_gpu_boost_percent = SparseOverride::Value(50);
+                        });
+                    }
+                }
+                let _ = self.store.mark_dirty_update(Instant::now(), |cfg| {
+                    cfg.profiles.mode_mut(key).fan.control_mode = mode;
+                });
+                self.apply_active_fan_profile();
+                self.sync_open_window_snapshots(WindowSurfaceId::Dashboard);
+                if self.windows.is_visible(WindowSurfaceId::ModeSettings) {
+                    self.sync_open_window_snapshots(WindowSurfaceId::ModeSettings);
+                }
+            }
+            ViewAction::SetFanBoostPercent { cpu, gpu } => {
+                let active_mode = self.state.active_mode;
+                let key = mode_config_key(active_mode);
+                let cpu_clamped = cpu.min(100);
+                let gpu_clamped = gpu.min(100);
+                let _ = self.store.mark_dirty_update(Instant::now(), |cfg| {
+                    let fan = &mut cfg.profiles.mode_mut(key).fan;
+                    fan.control_mode = preysense_contracts::FanControlMode::Custom;
+                    fan.wmi_cpu_boost_percent = SparseOverride::Value(u32::from(cpu_clamped));
+                    fan.wmi_gpu_boost_percent = SparseOverride::Value(u32::from(gpu_clamped));
+                });
+                self.apply_active_fan_profile();
+                self.sync_open_window_snapshots(WindowSurfaceId::Dashboard);
+                if self.windows.is_visible(WindowSurfaceId::ModeSettings) {
+                    self.sync_open_window_snapshots(WindowSurfaceId::ModeSettings);
+                }
             }
             ViewAction::SetGpuMuxMode(tile) => {
                 self.request_gpu_mode_tile(tile);
@@ -10891,6 +10991,7 @@ impl AppRuntimeCore {
                 });
                 if target_mode == self.state.active_mode {
                     self.apply_active_fan_profile();
+                    self.sync_open_window_snapshots(WindowSurfaceId::Dashboard);
                 }
             }
             HwViewAction::SelectFanMethod(method) => {
@@ -11109,6 +11210,7 @@ impl AppRuntimeCore {
                 }
                 if mode == self.state.active_mode {
                     self.apply_active_fan_profile();
+                    self.sync_open_window_snapshots(WindowSurfaceId::Dashboard);
                 }
             }
             HwViewAction::ResetFanProfile(mode) => {
@@ -16188,6 +16290,10 @@ mod tests {
                 usb_c_pd_active: core.usb_c_pd_active,
                 battery_is_charging: None,
                 battery_is_discharging: None,
+                fan_mode: preysense_contracts::FanControlMode::Auto,
+                cpu_boost_percent: 50,
+                gpu_boost_percent: 50,
+                fan_controls_enabled: true,
             },
         );
         assert!(!dash_snap.available_modes.contains(&PowerMode::Performance));
