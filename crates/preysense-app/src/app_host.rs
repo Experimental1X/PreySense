@@ -18717,9 +18717,9 @@ mod tests {
             );
             (
                 s.find_control("Dashboard.CpuTelemetry")
-                    .and_then(|c| c.value),
+                    .and_then(|c| c.value.clone()),
                 s.find_control("Dashboard.GpuTelemetry")
-                    .and_then(|c| c.value),
+                    .and_then(|c| c.value.clone()),
             )
         });
         assert!(cpu_clk.as_deref().is_some_and(|s| s.contains("3.85 GHz")));
