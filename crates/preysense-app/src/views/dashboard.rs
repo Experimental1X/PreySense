@@ -326,7 +326,6 @@ struct RailEntry {
     icon: &'static str,
     rect: DipRect,
     tab: Option<DashboardRailTab>,
-    opens_window: Option<WindowSurfaceId>,
 }
 
 #[derive(Debug)]
@@ -897,57 +896,29 @@ impl DashboardView {
         let rail_item_h = 40.0;
         let rail_gap = 6.0;
         let rail_y0 = TOPBAR_HEIGHT + 14.0;
-        let rail_defs: [(
-            &'static str,
-            &'static str,
-            Option<DashboardRailTab>,
-            Option<WindowSurfaceId>,
-        ); 6] = [
+        let rail_defs: [(&'static str, &'static str, Option<DashboardRailTab>); 6] = [
             (
                 RAIL_ITEM_HOME,
                 "Lucide.LayoutGrid",
                 Some(DashboardRailTab::Home),
-                None,
             ),
             (
                 RAIL_ITEM_SCENARIO,
                 "Lucide.Gauge",
                 Some(DashboardRailTab::Scenario),
-                None,
             ),
-            (
-                ids::NAV_LIGHTING,
-                "Lucide.Palette",
-                None,
-                Some(WindowSurfaceId::Keyboard),
-            ),
-            (
-                ids::NAV_OVERLAY,
-                "Lucide.Activity",
-                None,
-                Some(WindowSurfaceId::Metrics),
-            ),
-            (
-                ids::NAV_GAMES,
-                "Lucide.Gamepad2",
-                None,
-                Some(WindowSurfaceId::Games),
-            ),
-            (
-                ids::NAV_SETTINGS,
-                "Lucide.Settings",
-                None,
-                Some(WindowSurfaceId::Settings),
-            ),
+            (ids::NAV_LIGHTING, "Lucide.Palette", None),
+            (ids::NAV_OVERLAY, "Lucide.Activity", None),
+            (ids::NAV_GAMES, "Lucide.Gamepad2", None),
+            (ids::NAV_SETTINGS, "Lucide.Settings", None),
         ];
         let mut rail_items = [RailEntry {
             id: RAIL_ITEM_HOME,
             icon: "Lucide.LayoutGrid",
             rect: DipRect::ZERO,
             tab: Some(DashboardRailTab::Home),
-            opens_window: None,
         }; 6];
-        for (i, (id, icon, tab, win)) in rail_defs.into_iter().enumerate() {
+        for (i, (id, icon, tab)) in rail_defs.into_iter().enumerate() {
             rail_items[i] = RailEntry {
                 id,
                 icon,
@@ -958,7 +929,6 @@ impl DashboardView {
                     rail_item_h,
                 ),
                 tab,
-                opens_window: win,
             };
         }
         let rail_status_rect = if win_h >= 440.0 {
