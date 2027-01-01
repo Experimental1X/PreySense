@@ -1,0 +1,230 @@
+//! Model-agnostic Acer Gaming WMI fan fallback (`GetGamingFanBehavior`,
+//! `SetGamingFanBehavior`, and `SetGamingFanSpeed`) for laptops without a
+//! verified EC fan table or Direct-EC boost qualification.
+//!
+//! Bit-packing, slot discovery, and direct-duty encoding are derived from
+//! `yavcsd/rusty-predator` (MIT License; see `THIRD_PARTY_NOTICES.md`).
+
+/// Total fan slots supported by the Acer Gaming WMI behavior bitmask.
+pub const FAN_SLOTS: usize = 8;
+
+/// WMI method name used to probe per-slot fan behavior.
+pub const METHOD_GET_FAN_BEHAVIOR: &str = "GetGamingFanBehavior";
+
+/// CPU fan slot indices in `AcerGamingFunction` bitmaps.
+pub const CPU_SLOTS: &[usize] = &[0];
+
+/// GPU fan slot indices in `AcerGamingFunction` bitmaps (two-fan and three-fan layouts).
+pub const GPU_SLOTS: &[usize] = &[3, 4];
+
+/// Bitmask covering all controllable CPU/GPU fan slots (`0`, `3`, `4`).
+pub const CONTROLLABLE_SLOTS_MASK: u32 = (1 << 0) | (1 << 3) | (1 << 4);
+
+/// Logical fan group addressed by Acer Gaming WMI fan commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WmiFanGroup {
+    Cpu,
+    Gpu,
+}
+
+impl WmiFanGroup {
+    /// Returns the firmware slot indices assigned to this fan group.
+    #[must_use]
+    pub const fn slots(self) -> &'static [usize] {
+        match self {
+            Self::Cpu => CPU_SLOTS,
+            Self::Gpu => GPU_SLOTS,
+        }
+    }
+}
+
+/// Firmware fan mode encoded in `GetGamingFanBehavior` / `SetGamingFanBehavior`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WmiFanMode {
+    Auto = 1,
+    Max = 2,
+    Custom = 3,
+}
+
+impl WmiFanMode {
+    /// Decodes a 2-bit mode field from `GetGamingFanBehavior`.
+    /// `0` indicates an unset or absent fan slot and returns `None`.
+    #[must_use]
+    pub const fn from_bits(bits: u64) -> Option<Self> {
+        match bits {
+            1 => Some(Self::Auto),
+            2 => Some(Self::Max),
+            3 => Some(Self::Custom),
+            _ => None,
+        }
+    }
+}
+
+/// Decodes a slot's mode from a raw `GetGamingFanBehavior(1 << slot)` `gmOutput` value.
+/// Returns `None` if the status byte is non-zero, `slot >= FAN_SLOTS`, or the mode bits are `0`.
+#[must_use]
+pub const fn decode_fan_mode(slot: usize, output: u64) -> Option<WmiFanMode> {
+    if slot >= FAN_SLOTS || (output & 0xFF) != 0 {
+        return None;
+    }
+    let value = output >> 8;
+    let bits = (value >> (2 * slot)) & 0x3;
+    WmiFanMode::from_bits(bits)
+}
+
+/// Probes fan slots `0..FAN_SLOTS` via `GetGamingFanBehavior(1 << slot)` and returns
+/// the bitmask of slots that report a valid fan mode (`Auto`, `Max`, or `Custom`).
+pub fn discover_present_slots<F>(mut probe_get_behavior: F) -> u32
+where
+    F: FnMut(u64) -> Option<u64>,
+{
+    let mut present_mask: u32 = 0;
+    for slot in 0..FAN_SLOTS {
+        if let Some(output) = probe_get_behavior(1u64 << slot)
+            && decode_fan_mode(slot, output).is_some()
+        {
+            present_mask |= 1u32 << slot;
+        }
+    }
+    present_mask
+}
+
+/// Returns `true` when `present_mask` includes at least one controllable CPU or GPU slot.
+#[must_use]
+pub const fn has_controllable_slots(present_mask: u32) -> bool {
+    (present_mask & CONTROLLABLE_SLOTS_MASK) != 0
+}
+
+/// Iterates the present slot indices belonging to `group`.
+pub fn present_slots_for_group(
+    group: WmiFanGroup,
+    present_mask: u32,
+) -> impl Iterator<Item = usize> {
+    group
+        .slots()
+        .iter()
+        .copied()
+        .filter(move |&slot| (present_mask & (1u32 << slot)) != 0)
+}
+
+/// Encodes a `SetGamingFanBehavior` `gmInput` bitmap for `items` across `present_mask`.
+///
+/// Bits `0..15` carry the slot presence mask and bits `16 + 2*slot` carry each slot's
+/// 2-bit [`WmiFanMode`].
+#[must_use]
+pub fn behavior_input(items: &[(WmiFanGroup, WmiFanMode)], present_mask: u32) -> u64 {
+    let mut bitmap: u64 = 0;
+    let mut modes: u64 = 0;
+    for &(group, mode) in items {
+        for &slot in group.slots() {
+            if slot < FAN_SLOTS && (present_mask & (1u32 << slot)) != 0 {
+                bitmap |= 1u64 << slot;
+                modes |= (mode as u64) << (2 * slot);
+            }
+        }
+    }
+    bitmap | (modes << 16)
+}
+
+/// Encodes a uniform [`WmiFanMode`] across all present CPU and GPU slots.
+#[must_use]
+pub fn uniform_behavior_input(mode: WmiFanMode, present_mask: u32) -> u64 {
+    behavior_input(
+        &[(WmiFanGroup::Cpu, mode), (WmiFanGroup::Gpu, mode)],
+        present_mask,
+    )
+}
+
+/// Returns the 1-based firmware fan ID used by `SetGamingFanSpeed` for `slot`.
+#[must_use]
+pub const fn speed_id(slot: usize) -> u64 {
+    (slot as u64) + 1
+}
+
+/// Encodes a direct `SetGamingFanSpeed` `gmInput` payload: `(slot + 1) | ((duty as u64) << 8)`.
+#[must_use]
+pub const fn speed_direct_input(slot: usize, duty: u8) -> u64 {
+    speed_id(slot) | ((duty as u64) << 8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn behavior_bitmap_matches_two_fan_and_three_fan_layouts() {
+        let two_fans = (1u32 << 0) | (1u32 << 3);
+        assert_eq!(
+            uniform_behavior_input(WmiFanMode::Auto, two_fans),
+            0x0041_0009
+        );
+        assert_eq!(
+            uniform_behavior_input(WmiFanMode::Max, two_fans),
+            0x0082_0009
+        );
+        assert_eq!(
+            uniform_behavior_input(WmiFanMode::Custom, two_fans),
+            0x00C3_0009
+        );
+
+        let three_fans = (1u32 << 0) | (1u32 << 3) | (1u32 << 4);
+        assert_eq!(
+            uniform_behavior_input(WmiFanMode::Auto, three_fans),
+            0x0141_0019
+        );
+        assert_eq!(
+            uniform_behavior_input(WmiFanMode::Max, three_fans),
+            0x0282_0019
+        );
+        assert_eq!(
+            uniform_behavior_input(WmiFanMode::Custom, three_fans),
+            0x03C3_0019
+        );
+    }
+
+    #[test]
+    fn direct_speed_payload_matches_slot_ids() {
+        assert_eq!(speed_id(0), 1);
+        assert_eq!(speed_id(3), 4);
+        assert_eq!(speed_id(4), 5);
+        assert_eq!(speed_direct_input(0, 50), 0x3201);
+        assert_eq!(speed_direct_input(3, 50), 0x3204);
+        assert_eq!(speed_direct_input(4, 50), 0x3205);
+        assert_eq!(speed_direct_input(0, 0), 0x0001);
+        assert_eq!(speed_direct_input(3, 100), 0x6404);
+    }
+
+    #[test]
+    fn decode_fan_mode_and_slot_discovery_handle_present_and_absent_slots() {
+        // Slot 0 = Auto (1 << (8 + 0)), Slot 3 = Custom (3 << (8 + 6)), Slot 4 = Max (2 << (8 + 8))
+        let mask = discover_present_slots(|arg| match arg {
+            1 => Some(1u64 << 8),
+            8 => Some(3u64 << 14),
+            16 => Some(2u64 << 16),
+            // Status non-zero -> absent
+            2 => Some(0x01 | (1u64 << 10)),
+            // Mode bits 0 -> absent
+            4 => Some(0),
+            _ => None,
+        });
+        assert_eq!(mask, (1 << 0) | (1 << 3) | (1 << 4));
+        assert!(has_controllable_slots(mask));
+        assert_eq!(
+            present_slots_for_group(WmiFanGroup::Cpu, mask).collect::<Vec<_>>(),
+            vec![0]
+        );
+        assert_eq!(
+            present_slots_for_group(WmiFanGroup::Gpu, mask).collect::<Vec<_>>(),
+            vec![3, 4]
+        );
+
+        assert_eq!(decode_fan_mode(0, 1u64 << 8), Some(WmiFanMode::Auto));
+        assert_eq!(decode_fan_mode(3, 3u64 << 14), Some(WmiFanMode::Custom));
+        assert_eq!(decode_fan_mode(4, 2u64 << 16), Some(WmiFanMode::Max));
+        assert_eq!(decode_fan_mode(0, 0x01 | (1u64 << 8)), None);
+        assert_eq!(decode_fan_mode(0, 0), None);
+        assert_eq!(decode_fan_mode(8, 1u64 << 24), None);
+        assert!(!has_controllable_slots(1 << 1));
+    }
+}

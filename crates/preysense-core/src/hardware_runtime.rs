@@ -119,6 +119,7 @@ use crate::fans::software_loop::{
     SoftwareFanActuatorMode, SoftwareFanLoop, SoftwareFanTickDecision,
 };
 use crate::fans::types::{EcFanPolicy, FanCurveProfile, FanReferenceIdentity};
+use crate::fans::wmi_fallback::{self, WmiFanGroup, WmiFanMode};
 use crate::gpu_switch::{self, GpuSwitchHw, GpuSwitchOutcome};
 use crate::orchestrator::{
     DEFAULT_EVENT_QUEUE_CAPACITY, HardwareCoordinator, TransactionStepHandler, execute_transaction,
@@ -1705,6 +1706,9 @@ pub struct ProductionHardwareBackend {
     software_power_mode_stale: bool,
     software_native_auto_applied: bool,
     software_live_factory: Option<(PowerMode, crate::fans::types::FactoryFanTable)>,
+    wmi_fan_present_mask: Option<u32>,
+    wmi_fan_fallback_active: bool,
+    wmi_fan_last_pct: Option<[u8; 2]>,
     baselines: SessionBaselines,
     shared_driver: Arc<Mutex<Option<Arc<DriverBackend>>>>,
     shared_wmi: Arc<Mutex<SharedWmiSlot>>,
@@ -1815,6 +1819,9 @@ impl ProductionHardwareBackend {
             software_power_mode_stale: true,
             software_native_auto_applied: false,
             software_live_factory: None,
+            wmi_fan_present_mask: None,
+            wmi_fan_fallback_active: false,
+            wmi_fan_last_pct: None,
             baselines: SessionBaselines::default(),
             shared_driver,
             shared_wmi,
@@ -2042,7 +2049,10 @@ impl ProductionHardwareBackend {
         bios_version: Option<String>,
         ec_version: Option<String>,
     ) {
-        if self.has_owned_fan_table() || self.baselines.direct_ec_boost_applied {
+        if self.has_owned_fan_table()
+            || self.baselines.direct_ec_boost_applied
+            || self.wmi_fan_fallback_active
+        {
             return;
         }
         self.config.board_product = board_product;
@@ -2062,6 +2072,9 @@ impl ProductionHardwareBackend {
         self.fan_profile = FanHardwareProfileRegistry::try_resolve(Some(&fan_identity));
         self.compal_fan_adapter = CompalFanAdapter::new();
         self.etron_fan_adapter = None;
+        self.wmi_fan_present_mask = None;
+        self.wmi_fan_fallback_active = false;
+        self.wmi_fan_last_pct = None;
         self.baselines.fan_variant_source = FanVariantSource::None;
         self.baselines.cool_boost_probe_cached = None;
         self.baselines.cached_supported_modes = None;
@@ -2744,13 +2757,172 @@ impl ProductionHardwareBackend {
         self.read_power_mode().ok().map(PowerMode::to_wmi_byte)
     }
 
+    fn is_wmi_fan_fallback_eligible(&self) -> bool {
+        self.fan_profile.is_none()
+            && self.subsystems.direct_ec_fan_boost.is_none()
+            && !self.can_qualify_direct_ec_fan_boost()
+            && self.compal_fan_adapter.calibration().is_none()
+            && !FanHardwareProfileRegistry::supports_rom_boost(Some(&self.config.fan_identity()))
+    }
+
+    fn wmi_fan_behavior_payload(&self, mode: FanControlMode) -> u64 {
+        if (self.wmi_fan_fallback_active || self.is_wmi_fan_fallback_eligible())
+            && let Some(mask) = self.wmi_fan_present_mask
+            && wmi_fallback::has_controllable_slots(mask)
+        {
+            let wmi_mode = match mode {
+                FanControlMode::Auto => WmiFanMode::Auto,
+                FanControlMode::Max => WmiFanMode::Max,
+                FanControlMode::Custom => WmiFanMode::Custom,
+            };
+            return wmi_fallback::uniform_behavior_input(wmi_mode, mask);
+        }
+        match mode {
+            FanControlMode::Auto => WMI_FAN_BEHAVIOR_AUTO,
+            FanControlMode::Max => WMI_FAN_BEHAVIOR_MAX,
+            FanControlMode::Custom => WMI_FAN_BEHAVIOR_CUSTOM,
+        }
+    }
+
+    fn ensure_wmi_fan_fallback_mask(&mut self) -> Result<u32, HardwareBackendError> {
+        if !self.is_wmi_fan_fallback_eligible() {
+            return Err(HardwareBackendError::Unsupported(
+                "Direct EC fan boost is unavailable; WMI fan-percentage fallback is disabled."
+                    .to_string(),
+            ));
+        }
+        if let Some(mask) = self.wmi_fan_present_mask {
+            if wmi_fallback::has_controllable_slots(mask) {
+                return Ok(mask);
+            }
+            return Err(HardwareBackendError::Unsupported(
+                "No controllable CPU or GPU fan slots reported by GetGamingFanBehavior."
+                    .to_string(),
+            ));
+        }
+        if !self.has_wmi_configured() || self.config.wmi_gaming_object_path.is_empty() {
+            return Err(HardwareBackendError::Unsupported(
+                "WMI fan-percentage fallback is unavailable: WMI gaming backend is not configured."
+                    .to_string(),
+            ));
+        }
+        let mut mask: u32 = 0;
+        let mut any_response = false;
+        for slot in 0..wmi_fallback::FAN_SLOTS {
+            match exec_wmi_raw(
+                &mut self.subsystems,
+                &self.wmi_lane,
+                self.config.clock.as_ref(),
+                &self.config.wmi_gaming_object_path,
+                wmi_fallback::METHOD_GET_FAN_BEHAVIOR,
+                "gmInput",
+                1u64 << slot,
+                "gmOutput",
+                "WMI",
+            ) {
+                Ok(raw) => {
+                    any_response = true;
+                    if wmi_fallback::decode_fan_mode(slot, raw).is_some() {
+                        mask |= 1u32 << slot;
+                    }
+                }
+                Err(err @ HardwareBackendError::TemporarilyUnavailable(_))
+                | Err(err @ HardwareBackendError::Unsupported(_)) => {
+                    return Err(err);
+                }
+                Err(_) => {}
+            }
+        }
+        if !any_response {
+            return Err(HardwareBackendError::Unsupported(
+                "GetGamingFanBehavior probing failed across all fan slots.".to_string(),
+            ));
+        }
+        self.wmi_fan_present_mask = Some(mask);
+        if !wmi_fallback::has_controllable_slots(mask) {
+            return Err(HardwareBackendError::Unsupported(
+                "No controllable CPU or GPU fan slots reported by GetGamingFanBehavior."
+                    .to_string(),
+            ));
+        }
+        Ok(mask)
+    }
+
+    fn send_wmi_fan_fallback_speeds(
+        &mut self,
+        mask: u32,
+        cpu: u8,
+        gpu: u8,
+    ) -> Result<(), HardwareBackendError> {
+        for slot in wmi_fallback::present_slots_for_group(WmiFanGroup::Cpu, mask) {
+            self.exec_gaming_wmi(
+                wmi_defs::METHOD_SET_FAN_SPEED,
+                wmi_fallback::speed_direct_input(slot, cpu),
+            )?;
+        }
+        for slot in wmi_fallback::present_slots_for_group(WmiFanGroup::Gpu, mask) {
+            self.exec_gaming_wmi(
+                wmi_defs::METHOD_SET_FAN_SPEED,
+                wmi_fallback::speed_direct_input(slot, gpu),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn set_wmi_fan_boost_fallback(
+        &mut self,
+        cpu: u8,
+        gpu: u8,
+    ) -> Result<(u8, u8), HardwareBackendError> {
+        let mask = self.ensure_wmi_fan_fallback_mask()?;
+        let prev_pct = self.wmi_fan_last_pct;
+        let was_active = self.wmi_fan_fallback_active;
+        let custom_payload = wmi_fallback::uniform_behavior_input(WmiFanMode::Custom, mask);
+        self.exec_gaming_wmi(wmi_defs::METHOD_SET_FAN_BEHAVIOR, custom_payload)?;
+
+        if let Err(err) = self.send_wmi_fan_fallback_speeds(mask, cpu, gpu) {
+            if was_active
+                && let Some([prev_cpu, prev_gpu]) = prev_pct
+                && self
+                    .send_wmi_fan_fallback_speeds(mask, prev_cpu, prev_gpu)
+                    .is_ok()
+            {
+                self.wmi_fan_fallback_active = true;
+                self.wmi_fan_last_pct = Some([prev_cpu, prev_gpu]);
+                self.baselines.last_fan_mode = Some(FanControlMode::Custom);
+                return Err(HardwareBackendError::Failed(format!(
+                    "WMI fan speed write failed; rolled back to previous duty ({prev_cpu}%, {prev_gpu}%): {err}"
+                )));
+            }
+            self.wmi_fan_fallback_active = true;
+            let restored = self.restore_auto_fan_behavior();
+            if restored {
+                return Err(HardwareBackendError::Failed(format!(
+                    "WMI fan speed write failed; restored OEM Auto fan mode: {err}"
+                )));
+            }
+            self.baselines.last_fan_mode = Some(FanControlMode::Custom);
+            return Err(HardwareBackendError::PartialFailure(format!(
+                "WMI fan speed write failed and OEM Auto restore could not be confirmed: {err}"
+            )));
+        }
+
+        self.wmi_fan_fallback_active = true;
+        self.wmi_fan_last_pct = Some([cpu, gpu]);
+        self.baselines.last_fan_mode = Some(FanControlMode::Custom);
+        Ok((cpu, gpu))
+    }
+
     fn restore_auto_fan_behavior(&mut self) -> bool {
+        let payload = self.wmi_fan_behavior_payload(FanControlMode::Auto);
         let ok = self
-            .exec_gaming_wmi(wmi_defs::METHOD_SET_FAN_BEHAVIOR, WMI_FAN_BEHAVIOR_AUTO)
+            .exec_gaming_wmi(wmi_defs::METHOD_SET_FAN_BEHAVIOR, payload)
             .is_ok();
         if ok {
             self.baselines.last_fan_mode = Some(FanControlMode::Auto);
             self.baselines.direct_ec_boost_applied = false;
+            self.wmi_fan_fallback_active = false;
+            self.wmi_fan_last_pct = None;
             if let Some(etron) = self.etron_fan_adapter.as_ref() {
                 etron.invalidate();
             }
@@ -5045,7 +5217,10 @@ impl ProductionHardwareBackend {
                     },
                 )
             };
-            if need_auto_restore || self.baselines.direct_ec_boost_applied {
+            if need_auto_restore
+                || self.baselines.direct_ec_boost_applied
+                || self.wmi_fan_fallback_active
+            {
                 need_auto_restore = true;
                 auto_restored = self.restore_auto_fan_behavior();
             }
@@ -5056,7 +5231,7 @@ impl ProductionHardwareBackend {
             } else {
                 Ok(())
             }
-        } else if self.baselines.direct_ec_boost_applied {
+        } else if self.baselines.direct_ec_boost_applied || self.wmi_fan_fallback_active {
             if self.restore_auto_fan_behavior() {
                 Ok(())
             } else {
@@ -5068,6 +5243,7 @@ impl ProductionHardwareBackend {
 
         // Firmware may reset fan behavior across sleep; force the next mode request through.
         if !self.baselines.direct_ec_boost_applied
+            && !self.wmi_fan_fallback_active
             && !self.subsystems.fan_coordinator.is_native_ec_table_applied()
         {
             self.baselines.last_fan_mode = None;
@@ -6581,17 +6757,15 @@ impl HardwareBackend for ProductionHardwareBackend {
                 }
             }
         }
-        let payload = match mode {
-            FanControlMode::Auto => WMI_FAN_BEHAVIOR_AUTO,
-            FanControlMode::Max => WMI_FAN_BEHAVIOR_MAX,
-            FanControlMode::Custom => WMI_FAN_BEHAVIOR_CUSTOM,
-        };
+        let payload = self.wmi_fan_behavior_payload(mode);
         let wmi_res = self.exec_gaming_wmi(wmi_defs::METHOD_SET_FAN_BEHAVIOR, payload);
         match (table_restore_err, wmi_res) {
             (Some(err), Ok(_)) => {
                 self.baselines.last_fan_mode = Some(mode);
                 if mode != FanControlMode::Custom {
                     self.baselines.direct_ec_boost_applied = false;
+                    self.wmi_fan_fallback_active = false;
+                    self.wmi_fan_last_pct = None;
                     if let Some(wmi) = self.subsystems.direct_ec_wmi_adapter.as_mut() {
                         wmi.invalidate_fan_targets();
                     }
@@ -6606,6 +6780,8 @@ impl HardwareBackend for ProductionHardwareBackend {
                 self.baselines.last_fan_mode = Some(mode);
                 if mode != FanControlMode::Custom {
                     self.baselines.direct_ec_boost_applied = false;
+                    self.wmi_fan_fallback_active = false;
+                    self.wmi_fan_last_pct = None;
                     if let Some(wmi) = self.subsystems.direct_ec_wmi_adapter.as_mut() {
                         wmi.invalidate_fan_targets();
                     }
@@ -6809,10 +6985,7 @@ impl HardwareBackend for ProductionHardwareBackend {
                         .to_string()
                 }));
             }
-            return Err(HardwareBackendError::Unsupported(
-                "Direct EC fan boost is unavailable; WMI fan-percentage fallback is disabled."
-                    .to_string(),
-            ));
+            return self.set_wmi_fan_boost_fallback(clamped_cpu, clamped_gpu);
         }
         let ec_permit = self.acquire_transport(TransportDomain::Ec)?;
         let driver = match self.ensure_driver() {
@@ -7552,6 +7725,7 @@ impl HardwareBackend for ProductionHardwareBackend {
         self.software_last_native_recheck_ms = 0;
         let fans_dirty = self.has_owned_fan_table()
             || self.baselines.direct_ec_boost_applied
+            || self.wmi_fan_fallback_active
             || matches!(
                 self.baselines.last_fan_mode,
                 Some(FanControlMode::Max | FanControlMode::Custom)
@@ -8683,7 +8857,7 @@ impl HardwareRuntime {
 
     fn sync_coordinator_fan_mode(&mut self) {
         let b = self.coordinator.backend();
-        let actual = if b.baselines.direct_ec_boost_applied {
+        let actual = if b.baselines.direct_ec_boost_applied || b.wmi_fan_fallback_active {
             None
         } else {
             b.baselines.last_fan_mode
@@ -8735,6 +8909,7 @@ impl HardwareRuntime {
                             .as_ref()
                             .is_some_and(|a| a.has_owned_table())
                         || b.baselines.direct_ec_boost_applied
+                        || b.wmi_fan_fallback_active
                 } =>
             {
                 let res = match self.coordinator.backend_mut().set_fan_mode(mode) {
@@ -10634,5 +10809,235 @@ mod rom_boost_profile_tests {
         assert_eq!((p0.cpu_target_rpm, p0.gpu_target_rpm), (None, None));
         let p1 = &normalized.software_cooling_points[1];
         assert_eq!((p1.cooling_percent, p1.gpu_cooling_percent), (40, Some(50)));
+    }
+}
+
+#[cfg(test)]
+mod wmi_fan_fallback_runtime_tests {
+    use super::*;
+    use preysense_contracts::FakeClock;
+    use preysense_gpu::power_gate::{FakePowerStateProvider, POWER_DEVICE_D3};
+    use std::collections::BTreeMap;
+
+    struct ScriptedFanWmiSession {
+        present_slots: u32,
+        fail_speed_on_call: Option<usize>,
+        speed_call_count: usize,
+        calls: Arc<Mutex<Vec<(String, u64)>>>,
+    }
+
+    impl ScriptedFanWmiSession {
+        fn new(present_slots: u32) -> (Self, Arc<Mutex<Vec<(String, u64)>>>) {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            (
+                Self {
+                    present_slots,
+                    fail_speed_on_call: None,
+                    speed_call_count: 0,
+                    calls: Arc::clone(&calls),
+                },
+                calls,
+            )
+        }
+    }
+
+    impl WmiSession for ScriptedFanWmiSession {
+        fn namespace(&self) -> &str {
+            wmi_defs::NAMESPACE
+        }
+
+        fn get_object(&mut self, _: &str) -> Result<WmiObject, WmiError> {
+            Ok(WmiObject::default())
+        }
+
+        fn exec_query(&mut self, _: &str) -> Result<Vec<WmiObject>, WmiError> {
+            Ok(Vec::new())
+        }
+
+        fn exec_method(
+            &mut self,
+            _object_path: &str,
+            method_name: &str,
+            inputs: &[(&str, WmiValue)],
+        ) -> Result<WmiObject, WmiError> {
+            let arg = inputs
+                .iter()
+                .find(|(k, _)| *k == "gmInput")
+                .and_then(|(_, v)| v.as_u64())
+                .unwrap_or(0);
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method_name.to_string(), arg));
+
+            let mut out = WmiObject {
+                path: None,
+                properties: BTreeMap::new(),
+            };
+            match method_name {
+                "GetGamingFanBehavior" => {
+                    let slot = arg.trailing_zeros() as usize;
+                    let reply = if slot < wmi_fallback::FAN_SLOTS
+                        && (self.present_slots & (1u32 << slot)) != 0
+                    {
+                        1u64 << (8 + 2 * slot)
+                    } else {
+                        1u64
+                    };
+                    out.properties.insert("gmOutput".into(), WmiValue::U64(reply));
+                    Ok(out)
+                }
+                "SetGamingFanBehavior" => {
+                    out.properties.insert("gmOutput".into(), WmiValue::U64(0));
+                    Ok(out)
+                }
+                "SetGamingFanSpeed" => {
+                    self.speed_call_count += 1;
+                    if self.fail_speed_on_call == Some(self.speed_call_count) {
+                        return Err(WmiError::Operation {
+                            operation: "ExecMethod",
+                            message: "simulated SetGamingFanSpeed failure".into(),
+                        });
+                    }
+                    out.properties.insert("gmOutput".into(), WmiValue::U64(0));
+                    Ok(out)
+                }
+                _ => Err(WmiError::NotFound(method_name.to_string())),
+            }
+        }
+    }
+
+    fn make_backend(
+        product_name: &str,
+        session: Box<dyn SendWmiSession>,
+    ) -> ProductionHardwareBackend {
+        let clock = Arc::new(FakeClock::default());
+        let mut cfg = HardwareRuntimeConfig::new(product_name, clock.clone());
+        cfg.wmi_gaming_object_path = r#"AcerGamingFunction.InstanceName="ACPI\\PNP0C14\\0""#.into();
+        let mut sub = RuntimeSubsystems::with_providers(
+            clock,
+            Arc::new(FakePowerStateProvider::with_power_state(Some(
+                POWER_DEVICE_D3,
+            ))),
+            Arc::new(|| PowerSourceKind::Ac),
+        );
+        sub.wmi_session = Some(session);
+        ProductionHardwareBackend::new(cfg, sub)
+    }
+
+    #[test]
+    fn unqualified_three_fan_model_uses_wmi_fallback_and_clears_on_auto_max() {
+        let (session, calls) = ScriptedFanWmiSession::new((1 << 0) | (1 << 3) | (1 << 4));
+        let mut backend = make_backend("Acer Unlisted Model", Box::new(session));
+        assert!(backend.fan_profile().is_none());
+
+        assert_eq!(backend.set_fan_boost(50, 120).unwrap(), (50, 100));
+        assert!(backend.wmi_fan_fallback_active);
+        assert_eq!(backend.wmi_fan_last_pct, Some([50, 100]));
+
+        {
+            let recorded = calls.lock().unwrap();
+            let behavior_and_speeds: Vec<_> = recorded
+                .iter()
+                .filter(|(m, _)| m != "GetGamingFanBehavior")
+                .cloned()
+                .collect();
+            assert_eq!(
+                behavior_and_speeds,
+                vec![
+                    ("SetGamingFanBehavior".into(), 0x03C3_0019),
+                    ("SetGamingFanSpeed".into(), 0x3201),
+                    ("SetGamingFanSpeed".into(), 0x6404),
+                    ("SetGamingFanSpeed".into(), 0x6405),
+                ]
+            );
+        }
+
+        calls.lock().unwrap().clear();
+        assert_eq!(
+            backend.set_fan_mode(FanControlMode::Max).unwrap(),
+            FanControlMode::Max
+        );
+        assert!(!backend.wmi_fan_fallback_active);
+        assert_eq!(backend.wmi_fan_last_pct, None);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![("SetGamingFanBehavior".into(), 0x0282_0019)]
+        );
+
+        calls.lock().unwrap().clear();
+        assert_eq!(
+            backend.set_fan_mode(FanControlMode::Auto).unwrap(),
+            FanControlMode::Auto
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![("SetGamingFanBehavior".into(), 0x0141_0019)]
+        );
+    }
+
+    #[test]
+    fn unqualified_fallback_rolls_back_to_auto_or_previous_duty_on_speed_error() {
+        // Initial failure on GPU slot -> restores Auto
+        let (mut session, calls) = ScriptedFanWmiSession::new((1 << 0) | (1 << 3));
+        session.fail_speed_on_call = Some(2);
+        let mut backend = make_backend("Acer Unlisted Model", Box::new(session));
+
+        assert!(matches!(
+            backend.set_fan_boost(40, 60),
+            Err(HardwareBackendError::Failed(_))
+        ));
+        assert!(!backend.wmi_fan_fallback_active);
+        assert_eq!(backend.wmi_fan_last_pct, None);
+        let non_probe: Vec<_> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m != "GetGamingFanBehavior")
+            .cloned()
+            .collect();
+        assert_eq!(
+            non_probe,
+            vec![
+                ("SetGamingFanBehavior".into(), 0x00C3_0009),
+                ("SetGamingFanSpeed".into(), 0x2801),
+                ("SetGamingFanSpeed".into(), 0x3C04),
+                ("SetGamingFanBehavior".into(), 0x0041_0009),
+            ]
+        );
+
+        // Failure after a previous duty succeeded -> rolls back to previous duty (25%, 35%)
+        let (mut session2, calls2) = ScriptedFanWmiSession::new((1 << 0) | (1 << 3));
+        session2.fail_speed_on_call = Some(4);
+        let mut backend2 = make_backend("Acer Unlisted Model", Box::new(session2));
+        assert_eq!(backend2.set_fan_boost(25, 35).unwrap(), (25, 35));
+        calls2.lock().unwrap().clear();
+
+        assert!(matches!(
+            backend2.set_fan_boost(80, 90),
+            Err(HardwareBackendError::Failed(_))
+        ));
+        assert!(backend2.wmi_fan_fallback_active);
+        assert_eq!(backend2.wmi_fan_last_pct, Some([25, 35]));
+        assert_eq!(
+            *calls2.lock().unwrap(),
+            vec![
+                ("SetGamingFanBehavior".into(), 0x00C3_0009),
+                ("SetGamingFanSpeed".into(), 0x5001),
+                ("SetGamingFanSpeed".into(), 0x5A04),
+                ("SetGamingFanSpeed".into(), 0x1901),
+                ("SetGamingFanSpeed".into(), 0x2304),
+            ]
+        );
+    }
+
+    #[test]
+    fn qualified_model_never_engages_wmi_fan_speed_fallback() {
+        let (session, calls) = ScriptedFanWmiSession::new((1 << 0) | (1 << 3));
+        let mut backend = make_backend("Predator PHN16S-71", Box::new(session));
+        assert!(backend.fan_profile().is_some());
+        assert!(backend.set_fan_boost(50, 50).is_err());
+        assert!(!backend.wmi_fan_fallback_active);
+        assert!(calls.lock().unwrap().is_empty());
     }
 }

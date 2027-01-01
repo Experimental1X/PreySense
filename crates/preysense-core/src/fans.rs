@@ -14,6 +14,7 @@ pub mod references;
 pub mod registry;
 pub mod software_loop;
 pub mod types;
+pub mod wmi_fallback;
 pub mod zpc_controller;
 
 pub use controllers::{
