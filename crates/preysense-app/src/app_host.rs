@@ -7465,13 +7465,21 @@ impl AppRuntimeCore {
     /// Keep the hardware state and display-return guard independent of this hint.
     fn dashboard_gpu_tile(&self, preference: u8) -> Option<GpuModeTile> {
         let active = self.state.active_gpu_tile;
-        if matches!(active, None | Some(GpuModeTile::Auto))
-            && !self
+        let drs_fallback = self
+            .gpu_readout
+            .is_some_and(|r| r.is_drs_fallback_active(self.last_dds_status));
+        let dds_pending_or_drs = if drs_fallback {
+            !self
                 .last_dds_status
                 .is_some_and(|s| s.has_known_selection())
+        } else {
+            self.last_dds_status.is_none()
+        };
+        if matches!(active, None | Some(GpuModeTile::Auto))
+            && dds_pending_or_drs
             && preference == preysense_gpu::dds::DdsDisplayMode::Optimus as u8
             && self.gpu_readout.is_some_and(|r| {
-                (r.dds_installed || r.drs_available)
+                (r.dds_installed || drs_fallback)
                     && r.nvidia_adapter_present
                     && r.nvidia_disabled == Some(false)
                     && !r.bios_discrete_active()
