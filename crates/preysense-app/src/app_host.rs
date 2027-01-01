@@ -1135,6 +1135,7 @@ fn build_dashboard_snapshot(
         ram_used_gb,
         ram_total_gb,
         ram_percent,
+        ..DashboardSnapshot::default()
     }
 }
 
@@ -4126,13 +4127,14 @@ impl AppRuntimeCore {
         if let Some((baseline, erm4_supported)) = pending_gpu_baseline_persist {
             self.persist_gpu_baseline_if_needed(Some(baseline), Some(erm4_supported));
         }
-        let drs_fallback = self
-            .last_gpu_capabilities
-            .as_ref()
-            .is_some_and(|c| c.is_drs_fallback_active)
-            || self
-                .gpu_readout
-                .is_some_and(|r| r.is_drs_fallback_active(self.last_dds_status));
+        let drs_fallback = self.last_gpu_capabilities.as_ref().is_some_and(|c| {
+            !c.is_bios_discrete_active
+                && c.is_bios_mux_supported != Some(true)
+                && c.is_dds_supported != Some(true)
+                && self.gpu_readout.is_some_and(|r| r.drs_available)
+        }) || self
+            .gpu_readout
+            .is_some_and(|r| r.is_drs_fallback_active(self.last_dds_status));
         if drs_fallback
             && report
                 .gpu_display
@@ -7209,6 +7211,13 @@ impl AppRuntimeCore {
         let stale =
             self.windows.mode_settings.as_ref().is_some_and(|w| {
                 w.is_visible() && w.with_view(|v| v.selected_mode() != target_mode)
+            }) || self.windows.dashboard.as_ref().is_some_and(|d| {
+                d.is_visible()
+                    && d.with_view(|v| {
+                        v.active_tab() == DashboardRailTab::Scenario
+                            && (v.tuning.borrow().selected_mode() != target_mode
+                                || v.tuning.borrow().fans.selected_mode != target_mode)
+                    })
             });
         if stale {
             self.sync_open_window_snapshots(WindowSurfaceId::ModeSettings);
@@ -8434,7 +8443,8 @@ impl AppRuntimeCore {
                 }) || self.windows.dashboard.as_ref().is_some_and(|d| {
                     d.with_view(|v| {
                         v.active_tab() == DashboardRailTab::Scenario
-                            && v.tuning.borrow().selected_mode() != self.state.active_mode
+                            && (v.tuning.borrow().selected_mode() != self.state.active_mode
+                                || v.tuning.borrow().fans.selected_mode != self.state.active_mode)
                     })
                 }) {
                     self.sync_open_window_snapshots(WindowSurfaceId::ModeSettings);
@@ -8967,7 +8977,17 @@ impl AppRuntimeCore {
             WindowSurfaceId::FanCurve => {
                 let active_mode = self.tuning_selected_mode.unwrap_or(self.state.active_mode);
                 let fan = &cfg.profiles.mode(mode_config_key(active_mode)).fan;
-                let fan_mode = fan.control_mode;
+                let legacy_turbo_fans_owned = active_mode == PowerMode::Turbo
+                    && matches!(
+                        &self.backend,
+                        HardwareBackendSlot::Production { runtime, .. }
+                            if runtime.is_legacy_mode_fallback_active()
+                    );
+                let fan_mode = if legacy_turbo_fans_owned {
+                    preysense_contracts::FanControlMode::Max
+                } else {
+                    fan.control_mode
+                };
                 let fan_method = cfg.profiles.custom_method;
                 let coolboost = self
                     .pending_cool_boost
@@ -9046,6 +9066,7 @@ impl AppRuntimeCore {
                             v.unsaved_custom_draft = false;
                         }
                         v.selected_mode = active_mode;
+                        v.fan_controls_locked = legacy_turbo_fans_owned;
                         if !keep_unsaved_custom {
                             v.fan_mode = fan_mode;
                         }
@@ -9855,6 +9876,7 @@ impl AppRuntimeCore {
                         self.sync_open_window_snapshots(WindowSurfaceId::Dashboard);
                     }
                     DashboardRailTab::Scenario => {
+                        self.tuning_selected_mode = None;
                         if !self.simulate_mode {
                             self.request_frequency_limits();
                             self.factory_limits_retry_after = None;
@@ -18636,7 +18658,7 @@ mod tests {
             nvidia_adapter_present: true,
             dds_installed: false,
             drs_available: true,
-            drs_preference: Some(preysense_core::gpu_switch::DrsGpuPreference::Dgpu),
+            drs_preference: Some(preysense_gpu::drs::DrsGpuPreference::Dgpu),
             ..Default::default()
         };
         core.apply_gpu_readout(fixed_optimus);
@@ -18646,6 +18668,17 @@ mod tests {
 
         let snap = core.build_settings_snapshot(&core.store.shared_snapshot());
         assert!(snap.battery_charge_limit_available);
+
+        // Switching to Turbo syncs Scenario's embedded TuningWorkspace & FanCurveView immediately.
+        core.open_window(WindowSurfaceId::Dashboard);
+        core.handle_view_action(ViewAction::SelectDashboardTab(DashboardRailTab::Scenario));
+        core.handle_view_action(ViewAction::SetPowerMode(PowerMode::Turbo));
+        let (t_mode, f_mode) = core.windows.dashboard.as_ref().unwrap().with_view(|v| {
+            let t = v.tuning.borrow();
+            (t.selected_mode(), t.fans.selected_mode)
+        });
+        assert_eq!(t_mode, PowerMode::Turbo);
+        assert_eq!(f_mode, PowerMode::Turbo);
 
         core.shutdown();
         let _ = fs::remove_dir_all(&dir);

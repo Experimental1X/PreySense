@@ -748,6 +748,8 @@ pub struct FanCurveView {
     pub embedded: bool,
     /// Enables placing CoolBoost inline inside the top Fan Control card when embedded in V5 Scenario.
     pub inline_coolboost_enabled: bool,
+    /// True when firmware owns fans (e.g., legacy Turbo mode), locking fan mode/sliders/CoolBoost.
+    pub fan_controls_locked: bool,
     /// Keeps an unsaved Custom fan tab selection across same-mode snapshot refreshes.
     pub unsaved_custom_draft: bool,
     method_switch_width: f32,
@@ -862,6 +864,7 @@ impl FanCurveView {
             settings_expanded: false,
             embedded: false,
             inline_coolboost_enabled: false,
+            fan_controls_locked: false,
             unsaved_custom_draft: false,
             method_switch_width: 148.0,
             slots: Default::default(),
@@ -1947,6 +1950,9 @@ impl FanCurveView {
     }
 
     fn slider_enabled(&self, id: FanSlider) -> bool {
+        if self.fan_controls_locked {
+            return false;
+        }
         let boosts = self.fan_mode == FanControlMode::Custom
             && !self.supports_software_curve
             && !self.supports_native_ec;
@@ -2033,17 +2039,19 @@ impl FanCurveView {
         {
             return Some(Profile);
         }
-        if let Some(i) = segment_at(l.modes, 3, pt) {
-            return Some(Mode(
-                [
-                    FanControlMode::Auto,
-                    FanControlMode::Max,
-                    FanControlMode::Custom,
-                ][i],
-            ));
-        }
-        if self.inline_coolboost() && switch_rect(l.coolboost).contains(pt) {
-            return Some(CoolBoost);
+        if !self.fan_controls_locked {
+            if let Some(i) = segment_at(l.modes, 3, pt) {
+                return Some(Mode(
+                    [
+                        FanControlMode::Auto,
+                        FanControlMode::Max,
+                        FanControlMode::Custom,
+                    ][i],
+                ));
+            }
+            if self.inline_coolboost() && switch_rect(l.coolboost).contains(pt) {
+                return Some(CoolBoost);
+            }
         }
         if self.graph_editable() {
             if l.graph.contains(pt) {
@@ -2871,7 +2879,7 @@ impl HwViewSurface for FanCurveView {
                 ctx.tr(key),
                 UiaControlKind::TabItem,
                 body(modes[i]),
-                ctx.can_write_hardware,
+                ctx.can_write_hardware && !self.fan_controls_locked,
                 None,
                 None,
                 None,
@@ -2889,7 +2897,7 @@ impl HwViewSurface for FanCurveView {
                 ctx.tr(StringKey::CoolBoost),
                 UiaControlKind::CheckBox,
                 body(switch_rect(layout.coolboost)),
-                ctx.can_write_hardware,
+                ctx.can_write_hardware && !self.fan_controls_locked,
                 None,
                 Some(self.coolboost_enabled),
                 None,
@@ -3298,12 +3306,13 @@ impl HwViewSurface for FanCurveView {
             FanControlMode::Max => 1,
             FanControlMode::Custom => 2,
         };
+        let controls_disabled = !ctx.can_write_hardware || self.fan_controls_locked;
         tabs.states = [
             FanControlMode::Auto,
             FanControlMode::Max,
             FanControlMode::Custom,
         ]
-        .map(|mode| state_for(FanHit::Mode(mode), !ctx.can_write_hardware))
+        .map(|mode| state_for(FanHit::Mode(mode), controls_disabled))
         .to_vec();
         tabs.draw_with_motion(
             canvas,
@@ -3318,7 +3327,7 @@ impl HwViewSurface for FanCurveView {
                 canvas,
                 l.coolboost,
                 ctx,
-                state_for(FanHit::CoolBoost, !ctx.can_write_hardware),
+                state_for(FanHit::CoolBoost, controls_disabled),
             )?;
         }
         if self.embedded && self.curve_editor_supported() && self.show_fan_settings_card() {

@@ -4077,7 +4077,7 @@ mod tests {
         assert!(!v.handle_key_down(0x1b, &ctx));
         assert!(v.drain_actions().is_empty());
         assert!(v.mode_dropdown.popup_open);
-        let turbo = v.popup(&l).unwrap().item(4);
+        let turbo = v.popup(&l, &ctx).unwrap().item(4);
         click(&mut v, bounds, turbo);
         assert_eq!(
             v.drain_actions(),
@@ -4108,7 +4108,7 @@ mod tests {
             bounds,
             combo_rect(l.boost_mode, ModeSettingsView::BOOST_WIDTH),
         );
-        let item = v.popup(&l).unwrap().item(2);
+        let item = v.popup(&l, &ctx).unwrap().item(2);
         click(&mut v, bounds, item);
         assert_eq!(v.cpu_boost_mode, Some(2));
         assert!(!v.apply_cpu_limits);

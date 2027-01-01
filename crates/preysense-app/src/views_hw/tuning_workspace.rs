@@ -577,47 +577,54 @@ impl HwViewSurface for TuningWorkspace {
             NODE_FOOTER_BASE,
         )?;
 
-        let progress = self
-            .motion
-            .popup_progress(NODE_MODE_POPUP, self.mode_dropdown.popup_open);
-        if progress > 0.001 {
-            let popup = if self.mode_dropdown.popup_open {
-                preysense_ui::controls::DropdownPopup::compute(
-                    self.mode_dropdown.combo_rect(layout.selector_row),
-                    bounds,
-                    SpacingTokens::TITLE_BAR_HEIGHT,
-                    self.mode_dropdown.combo_rect(layout.selector_row).width,
-                    self.available_modes.len(),
-                    0.0,
-                )
-            } else if let Some(cached) = self.last_mode_popup {
-                cached
-            } else {
-                preysense_ui::controls::DropdownPopup::compute(
-                    self.mode_dropdown.combo_rect(layout.selector_row),
-                    bounds,
-                    SpacingTokens::TITLE_BAR_HEIGHT,
-                    self.mode_dropdown.combo_rect(layout.selector_row).width,
-                    self.available_modes.len(),
-                    0.0,
-                )
-            };
-            let hover = if self.mode_dropdown.popup_open
-                && let Some(WorkspaceHit::Item(i)) = self.hover
-            {
-                Some(i)
-            } else {
-                None
-            };
-            popup.draw_animated(
-                canvas,
-                &ctx.theme,
-                ctx.locale_code(),
-                &dropdown.items,
-                Some(dropdown.selected_index),
-                hover,
-                progress,
-            )?;
+        if !self.embedded {
+            let progress = self
+                .motion
+                .popup_progress(NODE_MODE_POPUP, self.mode_dropdown.popup_open);
+            if progress > 0.001 {
+                let popup = if self.mode_dropdown.popup_open {
+                    preysense_ui::controls::DropdownPopup::compute(
+                        self.mode_dropdown.combo_rect(layout.selector_row),
+                        bounds,
+                        SpacingTokens::TITLE_BAR_HEIGHT,
+                        self.mode_dropdown.combo_rect(layout.selector_row).width,
+                        self.available_modes.len(),
+                        0.0,
+                    )
+                } else if let Some(cached) = self.last_mode_popup {
+                    cached
+                } else {
+                    preysense_ui::controls::DropdownPopup::compute(
+                        self.mode_dropdown.combo_rect(layout.selector_row),
+                        bounds,
+                        SpacingTokens::TITLE_BAR_HEIGHT,
+                        self.mode_dropdown.combo_rect(layout.selector_row).width,
+                        self.available_modes.len(),
+                        0.0,
+                    )
+                };
+                let hover = if self.mode_dropdown.popup_open
+                    && let Some(WorkspaceHit::Item(i)) = self.hover
+                {
+                    Some(i)
+                } else {
+                    None
+                };
+                let mode_items: Vec<String> = self
+                    .available_modes
+                    .iter()
+                    .map(|&mode| power_mode_label(mode, ctx).to_string())
+                    .collect();
+                popup.draw_animated(
+                    canvas,
+                    &ctx.theme,
+                    ctx.locale_code(),
+                    &mode_items,
+                    Some(self.selector_index(self.selected_mode())),
+                    hover,
+                    progress,
+                )?;
+            }
         }
         Ok(())
     }
@@ -1399,7 +1406,10 @@ mod tests {
 
         let boost_node = store.get(1023).expect("CPU boost combo");
         let r = boost_node.bounds_screen_px;
-        let boost_pt = DipPoint::new((r.left + r.width / 2) as f32, (r.top + r.height / 2) as f32);
+        let boost_pt = DipPoint::new(
+            (r.left + r.width() / 2) as f32,
+            (r.top + r.height() / 2) as f32,
+        );
         assert!(view.handle_pointer_down(boost_pt, MouseButton::Left, bounds, &ctx));
         assert!(view.handle_pointer_up(boost_pt, MouseButton::Left, bounds, &ctx));
         assert!(view.tuning.has_dropdown());
