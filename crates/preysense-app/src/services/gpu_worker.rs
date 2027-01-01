@@ -311,6 +311,7 @@ fn run_gpu_job(hw: &mut ProductionGpuSwitchHw, job: GpuJob, ctx: GpuJobContext) 
                         tile,
                         outcome: GpuSwitchOutcome::Failed(format!("GPU switch postponed: {e}")),
                         dds_status: None,
+                        drs_preference: None,
                         topology_changed: false,
                         applied_refresh_hz: None,
                     }
@@ -354,6 +355,7 @@ fn switch_tile(
             tile: GpuModeTile::DgpuOnly,
             outcome: GpuSwitchOutcome::ConfirmationRequired,
             dds_status: None,
+            drs_preference: None,
             topology_changed: false,
             applied_refresh_hz: None,
         },
@@ -362,6 +364,7 @@ fn switch_tile(
             tile: GpuModeTile::Auto,
             outcome: GpuSwitchOutcome::Failed("Invalid GPU switch job.".into()),
             dds_status: None,
+            drs_preference: None,
             topology_changed: false,
             applied_refresh_hz: None,
         },

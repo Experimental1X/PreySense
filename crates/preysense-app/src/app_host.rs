@@ -16252,6 +16252,7 @@ mod tests {
                 tile: GpuModeTile::Optimus,
                 outcome: GpuSwitchOutcome::Applied,
                 dds_status: Some(optimus),
+                drs_preference: None,
                 topology_changed: false,
                 applied_refresh_hz: None,
             }),
@@ -16391,6 +16392,8 @@ mod tests {
             desktop_allows_disable: false,
             dds_installed: false,
             dds_status: None,
+            drs_available: false,
+            drs_preference: None,
         };
         core.apply_gpu_job_report(GpuJobReport {
             job: GpuJob::Switch(GpuModeTile::Auto),
@@ -16399,6 +16402,7 @@ mod tests {
                 tile: GpuModeTile::Auto,
                 outcome: preysense_core::gpu_switch::GpuSwitchOutcome::ConfirmationRequired,
                 dds_status: None,
+                drs_preference: None,
                 topology_changed: false,
                 applied_refresh_hz: None,
             }),
@@ -16428,6 +16432,7 @@ mod tests {
                 tile: GpuModeTile::Auto,
                 outcome: preysense_core::gpu_switch::GpuSwitchOutcome::RebootRequired,
                 dds_status: None,
+                drs_preference: None,
                 topology_changed: false,
                 applied_refresh_hz: None,
             }),
