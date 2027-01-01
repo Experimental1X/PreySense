@@ -14400,6 +14400,7 @@ pub fn run_native_app_with_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::views::common::NativeView;
     use std::fs;
 
     #[test]
