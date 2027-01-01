@@ -10913,6 +10913,11 @@ mod wmi_fan_fallback_runtime_tests {
     ) -> ProductionHardwareBackend {
         let clock = Arc::new(FakeClock::default());
         let mut cfg = HardwareRuntimeConfig::new(product_name, clock.clone());
+        if product_name == "Predator PHN16S-71" {
+            cfg.bios_version = Some("V1.28".into());
+            cfg.ec_version = Some("1.08".into());
+            cfg.board_product = Some("FTYPE_ARX".into());
+        }
         cfg.wmi_gaming_object_path = r#"AcerGamingFunction.InstanceName="ACPI\\PNP0C14\\0""#.into();
         let mut sub = RuntimeSubsystems::with_providers(
             clock,
