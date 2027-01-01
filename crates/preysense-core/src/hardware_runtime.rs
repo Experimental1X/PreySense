@@ -11361,15 +11361,17 @@ mod wmi_fan_fallback_runtime_tests {
     use preysense_gpu::power_gate::{FakePowerStateProvider, POWER_DEVICE_D3};
     use std::collections::BTreeMap;
 
+    type RecordedWmiCalls = Arc<Mutex<Vec<(String, u64)>>>;
+
     struct ScriptedFanWmiSession {
         present_slots: u32,
         fail_speed_on_call: Option<usize>,
         speed_call_count: usize,
-        calls: Arc<Mutex<Vec<(String, u64)>>>,
+        calls: RecordedWmiCalls,
     }
 
     impl ScriptedFanWmiSession {
-        fn new(present_slots: u32) -> (Self, Arc<Mutex<Vec<(String, u64)>>>) {
+        fn new(present_slots: u32) -> (Self, RecordedWmiCalls) {
             let calls = Arc::new(Mutex::new(Vec::new()));
             (
                 Self {
@@ -11626,11 +11628,11 @@ mod wmi_fan_fallback_runtime_tests {
         misc_mode: u8,
         fan_behavior: u64,
         fail_on_method: Option<(&'static str, u64)>,
-        calls: Arc<Mutex<Vec<(String, u64)>>>,
+        calls: RecordedWmiCalls,
     }
 
     impl ScriptedLegacyModeWmi {
-        fn new() -> (Self, Arc<Mutex<Vec<(String, u64)>>>) {
+        fn new() -> (Self, RecordedWmiCalls) {
             let calls = Arc::new(Mutex::new(Vec::new()));
             (
                 Self {
