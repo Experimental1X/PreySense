@@ -18700,13 +18700,13 @@ mod tests {
         assert_eq!(t_mode, PowerMode::Turbo);
         assert_eq!(f_mode, PowerMode::Turbo);
 
-        // Sleeping dGPU hides gpu_clock_mhz without waking the GPU, while CPU clock displays.
+        // Sleeping dGPU hides gpu_clock_mhz without waking the GPU, while CPU clock displays on Home.
         let mut sleeping = preysense_contracts::TelemetrySnapshot::default();
         sleeping.cpu.active_clock_mhz = preysense_contracts::TelemetrySample::fresh(3850, 1);
         sleeping.gpu.supply = preysense_contracts::GpuSensorSupply::ConfirmedAsleep;
         sleeping.gpu.core_clock_mhz = preysense_contracts::TelemetrySample::fresh(1650, 1);
         core.state.latest_telemetry = Some(sleeping);
-        core.sync_open_window_snapshots(WindowSurfaceId::Dashboard);
+        core.handle_view_action(ViewAction::SelectDashboardTab(DashboardRailTab::Home));
         let (cpu_clk, gpu_clk) = core.windows.dashboard.as_ref().unwrap().with_view(|v| {
             let s = v.build_frame(
                 &crate::views::common::ViewContext::new(
