@@ -2632,47 +2632,43 @@ impl DashboardView {
             m31: pane.x,
             m32: pane.y,
         });
-        let res = (|| -> Result<(), RenderError> {
-            match self.active_tab {
-                DashboardRailTab::Scenario => {
-                    self.tuning.borrow().draw(canvas, local_bounds, &hw_ctx)
-                }
-                DashboardRailTab::Lighting => {
-                    self.keyboard.borrow().draw(canvas, local_bounds, &hw_ctx)
-                }
-                DashboardRailTab::Monitoring if self.monitoring_overlay_studio => {
-                    self.metrics.borrow().draw(canvas, local_bounds, &hw_ctx)
-                }
-                DashboardRailTab::Games => self.games.borrow().draw(canvas, local_bounds, &hw_ctx),
-                DashboardRailTab::Settings => {
-                    let surface = Self::settings_surface_for_sub_tab(self.settings_sub_tab);
-                    let sub_ctx = self.embedded_settings_ctx(ctx, surface, pane);
-                    match self.settings_sub_tab {
-                        SettingsSubTab::General => {
-                            let view = self.settings_view.borrow();
-                            let frame = view.build_frame(&sub_ctx, pane.height);
-                            view.paint(canvas, &frame, &sub_ctx)
-                        }
-                        SettingsSubTab::Personalization => {
-                            let view = self.personalization_view.borrow();
-                            let frame = view.build_frame(&sub_ctx, pane.height);
-                            view.paint(canvas, &frame, &sub_ctx)
-                        }
-                        SettingsSubTab::Hotkeys => {
-                            let view = self.hotkeys_view.borrow();
-                            let frame = view.build_frame(&sub_ctx, pane.height);
-                            view.paint(canvas, &frame, &sub_ctx)
-                        }
-                        SettingsSubTab::Diagnostics => {
-                            let view = self.diagnostics_view.borrow();
-                            let frame = view.build_frame(&sub_ctx, pane.height);
-                            view.paint(canvas, &frame, &sub_ctx)
-                        }
+        let res: Result<(), RenderError> = match self.active_tab {
+            DashboardRailTab::Scenario => self.tuning.borrow().draw(canvas, local_bounds, &hw_ctx),
+            DashboardRailTab::Lighting => {
+                self.keyboard.borrow().draw(canvas, local_bounds, &hw_ctx)
+            }
+            DashboardRailTab::Monitoring if self.monitoring_overlay_studio => {
+                self.metrics.borrow().draw(canvas, local_bounds, &hw_ctx)
+            }
+            DashboardRailTab::Games => self.games.borrow().draw(canvas, local_bounds, &hw_ctx),
+            DashboardRailTab::Settings => {
+                let surface = Self::settings_surface_for_sub_tab(self.settings_sub_tab);
+                let sub_ctx = self.embedded_settings_ctx(ctx, surface, pane);
+                match self.settings_sub_tab {
+                    SettingsSubTab::General => {
+                        let view = self.settings_view.borrow();
+                        let frame = view.build_frame(&sub_ctx, pane.height);
+                        view.paint(canvas, &frame, &sub_ctx)
+                    }
+                    SettingsSubTab::Personalization => {
+                        let view = self.personalization_view.borrow();
+                        let frame = view.build_frame(&sub_ctx, pane.height);
+                        view.paint(canvas, &frame, &sub_ctx)
+                    }
+                    SettingsSubTab::Hotkeys => {
+                        let view = self.hotkeys_view.borrow();
+                        let frame = view.build_frame(&sub_ctx, pane.height);
+                        view.paint(canvas, &frame, &sub_ctx)
+                    }
+                    SettingsSubTab::Diagnostics => {
+                        let view = self.diagnostics_view.borrow();
+                        let frame = view.build_frame(&sub_ctx, pane.height);
+                        view.paint(canvas, &frame, &sub_ctx)
                     }
                 }
-                _ => Ok(()),
             }
-        })();
+            _ => Ok(()),
+        };
         canvas.pop_transform();
         canvas.pop_clip();
         res
@@ -4442,21 +4438,21 @@ impl NativeView for DashboardView {
             .filter(|c| c.is_enabled)
             .map(|c| c.automation_id.clone());
         if let Some(ref id) = hit_id {
-            if id == FAN_CPU_SLIDER_ID || id == FAN_GPU_SLIDER_ID {
-                if let Some(track) = self.slider_rect_for_id(id, &layout) {
-                    let is_gpu = id == FAN_GPU_SLIDER_ID;
-                    let now = Instant::now();
-                    if is_gpu {
-                        self.gpu_boost_slider.state.disabled = !self.snapshot.fan_controls_enabled;
-                        self.gpu_boost_slider.drag_to_x(track, pt.x, now);
-                    } else {
-                        self.cpu_boost_slider.state.disabled = !self.snapshot.fan_controls_enabled;
-                        self.cpu_boost_slider.drag_to_x(track, pt.x, now);
-                    }
-                    self.dragging_slider = Some(is_gpu);
-                    self.pressed_id = hit_id;
-                    return Vec::new();
+            if (id == FAN_CPU_SLIDER_ID || id == FAN_GPU_SLIDER_ID)
+                && let Some(track) = self.slider_rect_for_id(id, &layout)
+            {
+                let is_gpu = id == FAN_GPU_SLIDER_ID;
+                let now = Instant::now();
+                if is_gpu {
+                    self.gpu_boost_slider.state.disabled = !self.snapshot.fan_controls_enabled;
+                    self.gpu_boost_slider.drag_to_x(track, pt.x, now);
+                } else {
+                    self.cpu_boost_slider.state.disabled = !self.snapshot.fan_controls_enabled;
+                    self.cpu_boost_slider.drag_to_x(track, pt.x, now);
                 }
+                self.dragging_slider = Some(is_gpu);
+                self.pressed_id = hit_id;
+                return Vec::new();
             }
             let prev_state = self.state_for(id, true);
             let next_state = InteractionState {

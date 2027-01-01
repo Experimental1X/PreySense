@@ -8737,7 +8737,7 @@ impl AppRuntimeCore {
                         v.set_reduced_motion(reduced);
                         v.factory_pl1_readout_watts = factory_pl1_readout;
                         v.factory_pl2_readout_watts = factory_pl2_readout;
-                        v.set_factory_tau(factory_tau_by_mode.clone());
+                        v.set_factory_tau(factory_tau_by_mode);
                         v.on_battery = on_battery;
                         if !keep_unsaved_tuning {
                             if let Some((status, p)) = prochot_status_for_view {
