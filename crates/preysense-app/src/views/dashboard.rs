@@ -26,7 +26,7 @@ use preysense_ui::motion::{
 use preysense_ui::renderer::{
     Canvas, RenderError, TextAlign, TextFormatKey, TextWeight, VerticalAlign,
 };
-use preysense_ui::theme::{RadiiTokens, Rgba, SpacingTokens, ThemeTokens, TypographyTokens};
+use preysense_ui::theme::{Rgba, SpacingTokens, ThemeTokens, TypographyTokens};
 use preysense_ui::window::MouseButton;
 
 use crate::automation_ids::dashboard as ids;
@@ -1422,7 +1422,7 @@ impl DashboardView {
         canvas.draw_polyline(&pts, border, 1.0, false)?;
         if let Some(acc) = top_accent {
             canvas.fill_rect(
-                DipRect::new(rect.x + 14.0, rect.y, 44.0.min(rect.width * 0.35), 2.5),
+                DipRect::new(rect.x + 14.0, rect.y, 44.0_f32.min(rect.width * 0.35), 2.5),
                 acc,
             )?;
         }
