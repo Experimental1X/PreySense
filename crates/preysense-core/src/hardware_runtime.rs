@@ -4223,18 +4223,32 @@ impl ProductionHardwareBackend {
             .power_gate
             .provider()
             .has_single_nvidia_display_adapter();
+        let bios_mux_supported = self.firmware_mux_supported();
+        let dds_status = self.subsystems.dds.as_ref().and_then(|d| d.get_status().1);
+        let dds_available = self.subsystems.dds.is_some();
+        let dds_unavailable = !dds_available
+            || dds_status.is_some_and(|s| !s.is_supported && s.kmd_response == 0);
+        let is_drs_fallback_active = !discrete
+            && bios_mux_supported == Some(false)
+            && disabled != Some(true)
+            && single_adapter
+            && dds_unavailable
+            && preysense_gpu::drs::is_drs_available(false);
         GpuModeCapabilityEvaluator::evaluate(GpuModeEvalInput {
             is_pending: false,
             is_switch_in_progress,
             is_bios_discrete_active: discrete,
-            is_bios_mux_supported: self.firmware_mux_supported(),
-            is_dds_available: Some(self.subsystems.dds.is_some()),
-            dds_status: None,
-            was_dds_supported: self.subsystems.dds.as_ref().map(|_| true),
+            is_bios_mux_supported: bios_mux_supported,
+            is_dds_available: Some(dds_available),
+            dds_status,
+            was_dds_supported: dds_status
+                .map(|s| s.is_supported)
+                .or_else(|| dds_available.then_some(true)),
             nvidia_display_disabled: disabled,
             has_dds_blockers: false,
             nvidia_adapter_present: single_adapter,
             dds_initialization_may_recover: false,
+            is_drs_fallback_active,
         })
     }
 
