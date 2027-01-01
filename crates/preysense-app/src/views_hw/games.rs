@@ -34,8 +34,8 @@ use preysense_ui::uia::{UiaControlKind, UiaTreeStore};
 use super::overlay_settings::PopupLayout;
 use crate::automation_ids;
 use crate::game_library_view_state::{
-    GAMES_WINDOW_BOTTOM_MARGIN_DIP, GAMES_WINDOW_DEFAULT_ROWS, GameSortEntry,
-    GameSortOrder, GameStoreKind, sort_games,
+    GAMES_WINDOW_BOTTOM_MARGIN_DIP, GAMES_WINDOW_DEFAULT_ROWS, GameSortEntry, GameSortOrder,
+    GameStoreKind, sort_games,
 };
 use crate::window_specs::WindowSurfaceId;
 use preysense_ui::window::MouseButton;
@@ -793,24 +793,38 @@ fn settings_gear_hit_rect(bar: DipRect) -> DipRect {
 }
 
 impl Layout {
-    fn new(bounds: DipRect) -> Self {
-        let bar = title_bar_rect(bounds);
+    fn for_bounds(bounds: DipRect, embedded: bool) -> Self {
+        let bar = if embedded {
+            DipRect::ZERO
+        } else {
+            title_bar_rect(bounds)
+        };
         let toolbar = standard_content_rect(
             bounds,
-            bounds.y + SpacingTokens::TITLE_BAR_HEIGHT + 10.0,
+            bounds.y
+                + if embedded {
+                    6.0
+                } else {
+                    SpacingTokens::TITLE_BAR_HEIGHT + 10.0
+                },
             56.0,
         );
         let y = toolbar.y + 11.0;
+        let search_reserved = if embedded { 42.0 } else { 0.0 };
         let search = DipRect::new(
             toolbar.x + 12.0,
             y,
-            (toolbar.width - 390.0).max(120.0),
+            (toolbar.width - 390.0 - search_reserved).max(120.0),
             34.0,
         );
         let sort = DipRect::new(search.right() + 8.0, y, 150.0, 34.0);
         let import = DipRect::new(sort.right() + 6.0, y, 92.0, 34.0);
         let add = DipRect::new(import.right() + 6.0, y, 106.0, 34.0);
-        let gear = settings_gear_hit_rect(bar);
+        let gear = if embedded {
+            DipRect::new(add.right() + 6.0, y, 34.0, 34.0)
+        } else {
+            settings_gear_hit_rect(bar)
+        };
         let top = toolbar.bottom() + 10.0;
         let grid = DipRect::new(
             bounds.x + 16.0,
@@ -818,9 +832,14 @@ impl Layout {
             bounds.width - 32.0,
             (bounds.bottom() - top - GAMES_WINDOW_BOTTOM_MARGIN_DIP as f32).max(0.0),
         );
+        let pop_y = if embedded {
+            toolbar.bottom() + 4.0
+        } else {
+            bar.bottom() + 4.0
+        };
         let pop = DipRect::new(
             (bounds.right() - 280.0 - 8.0).max(bounds.x + 8.0),
-            bar.bottom() + 4.0,
+            pop_y,
             280.0,
             96.0,
         );
@@ -838,6 +857,11 @@ impl Layout {
             input,
             clear,
         }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn new(bounds: DipRect) -> Self {
+        Self::for_bounds(bounds, false)
     }
     const EMPTY_BADGE_SIZE: f32 = 64.0;
     const EMPTY_ICON_TO_TITLE_GAP: f32 = 10.0;
@@ -909,6 +933,7 @@ pub struct LibraryGameEntry {
 #[derive(Debug)]
 pub struct GamesLibraryView {
     pub title_bar: WindowTitleBar,
+    pub embedded: bool,
     pub search_box: SearchBox,
     pub sort_order: GameSortOrder,
     pub settings_popover_open: bool,
@@ -943,6 +968,7 @@ impl GamesLibraryView {
         key_box.automation_id = "Games.SteamGridDbApiKeyBox".to_string();
         Self {
             title_bar,
+            embedded: false,
             search_box,
             sort_order: GameSortOrder::LastPlayed,
             settings_popover_open: false,
@@ -963,8 +989,12 @@ impl GamesLibraryView {
         }
     }
 
+    fn layout(&self, bounds: DipRect) -> Layout {
+        Layout::for_bounds(bounds, self.embedded)
+    }
+
     fn hit(&self, pt: DipPoint, bounds: DipRect) -> Option<Target> {
-        let l = Layout::new(bounds);
+        let l = self.layout(bounds);
         if let Some(menu) = self.menu {
             return l.popup(bounds, menu).hit(pt).map(Target::Item);
         }
@@ -1119,11 +1149,8 @@ impl GamesLibraryView {
         self.pointer.reset(&mut self.grid);
         self.flush_steam_grid_db_key();
         self.settings_popover_open = !self.settings_popover_open;
-        self.popup_motion.trigger_popup_open(
-            0x3610,
-            self.settings_popover_open,
-            Instant::now(),
-        );
+        self.popup_motion
+            .trigger_popup_open(0x3610, self.settings_popover_open, Instant::now());
     }
 
     pub fn update_steam_grid_db_key(&mut self, key: String) {
@@ -1257,13 +1284,17 @@ impl HwViewSurface for GamesLibraryView {
     }
 
     fn hit_test_title_bar_control(&self, pt: DipPoint, bounds: DipRect) -> bool {
-        settings_gear_hit_rect(title_bar_rect(bounds)).contains(pt)
+        !self.embedded && settings_gear_hit_rect(title_bar_rect(bounds)).contains(pt)
     }
 
     fn measure_height_dip(&self, ctx: &HwViewContext) -> f32 {
         // Exact chrome + complete visible rows (up to 3 rows, without trailing row gap)
         // regardless of whether the library is empty, ending with a 16 DIP bottom margin.
-        let top_chrome = SpacingTokens::TITLE_BAR_HEIGHT + 10.0 + 56.0 + 10.0;
+        let top_chrome = if self.embedded {
+            6.0 + 56.0 + 10.0
+        } else {
+            SpacingTokens::TITLE_BAR_HEIGHT + 10.0 + 56.0 + 10.0
+        };
         let bottom_margin = GAMES_WINDOW_BOTTOM_MARGIN_DIP as f32;
         let max_work_h = ctx.max_work_height_dip();
         let avail = (max_work_h - top_chrome - bottom_margin).max(0.0);
@@ -1272,9 +1303,7 @@ impl HwViewSurface for GamesLibraryView {
             .layout
             .fit_complete_rows(avail, GAMES_WINDOW_DEFAULT_ROWS)
             .max(1);
-        (top_chrome
-            + self.grid.layout.viewport_height_for_rows(visible_rows)
-            + bottom_margin)
+        (top_chrome + self.grid.layout.viewport_height_for_rows(visible_rows) + bottom_margin)
             .min(max_work_h)
     }
 
@@ -1283,7 +1312,7 @@ impl HwViewSurface for GamesLibraryView {
     }
 
     fn handle_pointer_move(&mut self, pt: DipPoint, bounds: DipRect, _ctx: &HwViewContext) -> bool {
-        let l = Layout::new(bounds);
+        let l = self.layout(bounds);
         if self.pressed == Some(Target::Search) {
             return self.search_box.inner.handle_pointer_drag(l.search, pt);
         }
@@ -1305,7 +1334,7 @@ impl HwViewSurface for GamesLibraryView {
         bounds: DipRect,
         _ctx: &HwViewContext,
     ) -> bool {
-        let l = Layout::new(bounds);
+        let l = self.layout(bounds);
         let target = self.hit(pt, bounds);
         let was_focused = self.search_box.inner.focused || self.steam_grid_db_key_box.focused;
         self.pressed = target.filter(|_| button == MouseButton::Left);
@@ -1364,7 +1393,7 @@ impl HwViewSurface for GamesLibraryView {
         bounds: DipRect,
         _ctx: &HwViewContext,
     ) -> bool {
-        let l = Layout::new(bounds);
+        let l = self.layout(bounds);
         if let Some(target) = self.pressed.take() {
             if button != MouseButton::Left {
                 return true;
@@ -1486,7 +1515,7 @@ impl HwViewSurface for GamesLibraryView {
             return false;
         }
         self.pointer
-            .wheel(&mut self.grid, Layout::new(bounds).grid, pt, delta)
+            .wheel(&mut self.grid, self.layout(bounds).grid, pt, delta)
     }
 
     fn handle_pointer_leave(&mut self) {
@@ -1550,7 +1579,7 @@ impl HwViewSurface for GamesLibraryView {
     fn register_uia(&self, store: &mut UiaTreeStore, ctx: &HwViewContext, origin_px: PxRect) {
         let root_id = 1701;
         let mut children = Vec::new();
-        let layout = Layout::new(DipRect::new(
+        let layout = self.layout(DipRect::new(
             0.0,
             0.0,
             ctx.dpi.px_to_dip_x(origin_px.width()),
@@ -1759,30 +1788,32 @@ impl HwViewSurface for GamesLibraryView {
     ) -> Result<(), RenderError> {
         let theme = &ctx.theme;
         let loc = ctx.locale_code();
-        let bar = DipRect::new(
-            bounds.x,
-            bounds.y,
-            bounds.width,
-            SpacingTokens::TITLE_BAR_HEIGHT,
-        );
-        draw_localized_title_bar(
-            &self.title_bar,
-            canvas,
-            bar,
-            theme,
-            loc,
-            ctx.tr(StringKey::Games),
-        )?;
-        let _ = super::common::draw_title_bar_settings_gear(
-            canvas,
-            bar,
-            self.hover == Some(Target::Gear) || self.settings_popover_open,
-            self.pressed == Some(Target::Gear),
-            theme,
-        )?;
+        if !self.embedded {
+            let bar = DipRect::new(
+                bounds.x,
+                bounds.y,
+                bounds.width,
+                SpacingTokens::TITLE_BAR_HEIGHT,
+            );
+            draw_localized_title_bar(
+                &self.title_bar,
+                canvas,
+                bar,
+                theme,
+                loc,
+                ctx.tr(StringKey::Games),
+            )?;
+            let _ = super::common::draw_title_bar_settings_gear(
+                canvas,
+                bar,
+                self.hover == Some(Target::Gear) || self.settings_popover_open,
+                self.pressed == Some(Target::Gear),
+                theme,
+            )?;
+        }
 
         // Toolbar card: Search | Sort | Import | Add Game
-        let l = Layout::new(bounds);
+        let l = self.layout(bounds);
         let toolbar = l.toolbar;
         canvas.fill_rounded_rect(toolbar, RadiiTokens::CARD, theme.card_bg)?;
         ctx.draw_game_search(&self.search_box, canvas, l.search)?;
@@ -1827,6 +1858,14 @@ impl HwViewSurface for GamesLibraryView {
         add_btn.state.hovered = self.hover == Some(Target::Add);
         add_btn.state.pressed = self.pressed == Some(Target::Add);
         add_btn.draw(canvas, l.add, theme, loc)?;
+        if self.embedded {
+            let mut gear_btn = Button::standard("");
+            gear_btn.icon_key = Some("Lucide.Settings");
+            gear_btn.automation_id = "Games.BtnSettings".to_string();
+            gear_btn.state.hovered = self.hover == Some(Target::Gear) || self.settings_popover_open;
+            gear_btn.state.pressed = self.pressed == Some(Target::Gear);
+            gear_btn.draw(canvas, l.gear, theme, loc)?;
+        }
         let grid_origin = DipPoint::new(l.grid.x, l.grid.y);
         if self.grid.items.is_empty() {
             let with_actions = self.all_games.is_empty();
@@ -1913,15 +1952,18 @@ impl HwViewSurface for GamesLibraryView {
             let animated = pop_p < 0.999;
             let slide_y = -4.0 * (1.0 - pop_p);
             let layered = if animated {
-                canvas.push_transform(
-                    preysense_ui::motion::anchor_scale_translate_matrix(
-                        pop.center_x(),
-                        pop.y,
-                        1.0,
-                        slide_y,
-                    ),
+                canvas.push_transform(preysense_ui::motion::anchor_scale_translate_matrix(
+                    pop.center_x(),
+                    pop.y,
+                    1.0,
+                    slide_y,
+                ));
+                let layer_r = DipRect::new(
+                    pop.x - 8.0,
+                    pop.y - 6.0,
+                    pop.width + 16.0,
+                    pop.height + 18.0,
                 );
-                let layer_r = DipRect::new(pop.x - 8.0, pop.y - 6.0, pop.width + 16.0, pop.height + 18.0);
                 canvas.push_opacity_layer(layer_r, pop_p)
             } else {
                 false
@@ -1941,7 +1983,8 @@ impl HwViewSurface for GamesLibraryView {
                     .is_empty()
                     .then(|| ctx.tr(StringKey::SteamGridDB_API_Key));
                 key_box.draw_with_placeholder(canvas, input, theme, loc, placeholder)?;
-                let mut clear_btn = Button::new(ctx.tr(StringKey::Clear_Cache), ButtonVariant::Standard);
+                let mut clear_btn =
+                    Button::new(ctx.tr(StringKey::Clear_Cache), ButtonVariant::Standard);
                 clear_btn.icon_key = Some("Lucide.RotateCcw");
                 clear_btn.automation_id = "Games.ClearArtworkCache".to_string();
                 clear_btn.state.hovered = self.hover == Some(Target::Clear);
@@ -2008,10 +2051,7 @@ mod tests {
 
     #[test]
     fn background_artwork_decode_wakes_the_view_and_is_shared() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../pics/v4.0.0/Games.png"
-        );
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../pics/v4.0.0/Games.png");
         let rect = DipRect::new(0.0, 0.0, 40.0, 60.0);
         let mut view = GamesLibraryView::new();
         view.set_visible(true);
@@ -2415,7 +2455,12 @@ mod tests {
         let empty_h = view.measure_height_dip(&ctx_1080);
         assert_eq!(
             empty_h,
-            SpacingTokens::TITLE_BAR_HEIGHT + 10.0 + 56.0 + 10.0 + 16.0 + (3.0 * 248.0 + 2.0 * 12.0)
+            SpacingTokens::TITLE_BAR_HEIGHT
+                + 10.0
+                + 56.0
+                + 10.0
+                + 16.0
+                + (3.0 * 248.0 + 2.0 * 12.0)
         );
         view.set_games(sample_games(20));
         assert_eq!(view.measure_height_dip(&ctx_1080), empty_h);
@@ -2432,7 +2477,9 @@ mod tests {
         let l = Layout::new(DipRect::new(0.0, 0.0, 920.0, empty_h));
         assert_eq!(l.grid.bottom(), empty_h - 16.0);
         assert_eq!(
-            view.grid.layout.fit_complete_rows(l.grid.height, GAMES_WINDOW_DEFAULT_ROWS),
+            view.grid
+                .layout
+                .fit_complete_rows(l.grid.height, GAMES_WINDOW_DEFAULT_ROWS),
             3
         );
     }

@@ -131,7 +131,9 @@ enum HotkeyStatusBanner {
 impl HotkeyStatusBanner {
     fn format(&self, locale: Locale) -> String {
         match self {
-            Self::Unavailable => preysense_i18n::get(locale, StringKey::Hotkey_Unavailable).to_string(),
+            Self::Unavailable => {
+                preysense_i18n::get(locale, StringKey::Hotkey_Unavailable).to_string()
+            }
             Self::PredatorChordSwapped => {
                 preysense_i18n::get(locale, StringKey::Hotkey_Predator_Chord_Swapped).to_string()
             }
@@ -167,6 +169,7 @@ impl HotkeyStatusBanner {
 #[derive(Debug)]
 pub struct HotkeysView {
     pub snapshot: HotkeysSnapshot,
+    pub embedded_width_dip: Option<f32>,
     banner_kind: Option<HotkeyStatusBanner>,
     last_auto_banner: Option<String>,
     recording: Option<RecordingTarget>,
@@ -188,6 +191,7 @@ impl HotkeysView {
     pub fn new(snapshot: HotkeysSnapshot) -> Self {
         Self {
             snapshot,
+            embedded_width_dip: None,
             banner_kind: None,
             last_auto_banner: None,
             recording: None,
@@ -446,7 +450,13 @@ impl HotkeysView {
         ctx: &ViewContext,
         max_work_height_dip: f32,
     ) -> (DipSize, HotkeysLayout) {
-        let win_w = ctx.spec.width_dip as f32;
+        let embedded = self.embedded_width_dip.is_some();
+        let win_w = self.embedded_width_dip.unwrap_or(ctx.spec.width_dip as f32);
+        let title_h = if embedded {
+            0.0
+        } else {
+            SpacingTokens::TITLE_BAR_HEIGHT
+        };
         let pad_x = 14.0_f32;
         let card_w = win_w - pad_x * 2.0;
         let cp = SpacingTokens::CARD_PADDING;
@@ -468,19 +478,18 @@ impl HotkeysView {
         let content_height = 8.0 + rows_card_h + SpacingTokens::MAIN_SECTION_MARGIN + mode_card_h;
 
         let footer_h = WindowFooterSurface::desired_height();
-        let total = SpacingTokens::TITLE_BAR_HEIGHT
-            + content_height
-            + footer_h
-            + SpacingTokens::WINDOW_FOOTER_MARGIN.vertical();
-        let win_size = ctx.clamp_content_size(win_w, total, max_work_height_dip);
+        let total =
+            title_h + content_height + footer_h + SpacingTokens::WINDOW_FOOTER_MARGIN.vertical();
+        let win_size = if embedded {
+            DipSize::new(win_w, max_work_height_dip)
+        } else {
+            ctx.clamp_content_size(win_w, total, max_work_height_dip)
+        };
         let footer_rect = footer_rect_for_window(win_size);
-        let scroll_h = (footer_rect.y
-            - SpacingTokens::WINDOW_FOOTER_MARGIN.top
-            - SpacingTokens::TITLE_BAR_HEIGHT)
-            .max(0.0);
-        let scroll_viewport = DipRect::new(0.0, SpacingTokens::TITLE_BAR_HEIGHT, win_w, scroll_h);
+        let scroll_h = (footer_rect.y - SpacingTokens::WINDOW_FOOTER_MARGIN.top - title_h).max(0.0);
+        let scroll_viewport = DipRect::new(0.0, title_h, win_w, scroll_h);
 
-        let oy = SpacingTokens::TITLE_BAR_HEIGHT
+        let oy = title_h
             - self
                 .scroll
                 .scroll_y
@@ -571,10 +580,14 @@ impl NativeView for HotkeysView {
         frame.footer_rect = Some(l.footer_rect);
 
         let mut id = 10u64;
-        frame
-            .controls
-            .push(title_bar_close_record(id, frame.title_bar_rect, ctx));
-        id += 1;
+        if self.embedded_width_dip.is_none() {
+            frame
+                .controls
+                .push(title_bar_close_record(id, frame.title_bar_rect, ctx));
+            id += 1;
+        } else {
+            frame.title_bar_rect = DipRect::ZERO;
+        }
 
         for (rl, data) in l.rows.iter().zip(&self.snapshot.rows) {
             let slug = Self::action_slug(rl.action);
@@ -672,14 +685,16 @@ impl NativeView for HotkeysView {
         ctx: &ViewContext,
     ) -> Result<(), RenderError> {
         let (_, l) = self.compute_layout(ctx, frame.window_size.height);
-        draw_title_bar(
-            canvas,
-            frame.title_bar_rect,
-            ctx.tr(StringKey::Hotkeys),
-            "",
-            self.state_for("BtnClose", true),
-            ctx,
-        )?;
+        if self.embedded_width_dip.is_none() {
+            draw_title_bar(
+                canvas,
+                frame.title_bar_rect,
+                ctx.tr(StringKey::Hotkeys),
+                "",
+                self.state_for("BtnClose", true),
+                ctx,
+            )?;
+        }
 
         canvas.push_clip(l.scroll_viewport);
 
@@ -1082,7 +1097,9 @@ impl NativeView for HotkeysView {
     }
 
     fn handle_key_down(&mut self, key: u16, _ctx: &ViewContext) -> Vec<ViewAction> {
-        self.capture_foreground_key(key, false).into_iter().collect()
+        self.capture_foreground_key(key, false)
+            .into_iter()
+            .collect()
     }
 
     fn handle_alt_key_down(&mut self, key: u16) -> Option<ViewAction> {

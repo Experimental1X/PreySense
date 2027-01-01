@@ -67,6 +67,9 @@ use preysense_lighting::win32_adapters::{
 };
 use preysense_platform::hid::{DeviceChangeKind, HidArrivalHub};
 use preysense_platform::windows::Win32::Foundation::{HWND, WAIT_OBJECT_0};
+use preysense_platform::windows::Win32::System::SystemInformation::{
+    GlobalMemoryStatusEx, MEMORYSTATUSEX,
+};
 use preysense_platform::windows::Win32::System::Threading::INFINITE;
 use preysense_platform::windows::Win32::UI::Shell::ShellExecuteW;
 use preysense_platform::windows::Win32::UI::WindowsAndMessaging::{
@@ -131,7 +134,9 @@ use crate::tray_host::{
 use crate::update_policy::is_trusted_github_url;
 use crate::views::battery_window::BatterySnapshot;
 use crate::views::common::{NativeViewWindow, ViewAction, ViewContext};
-use crate::views::dashboard::{BatteryCardState, DashboardSnapshot};
+use crate::views::dashboard::{
+    BatteryCardState, DashboardRailTab, DashboardSnapshot, SettingsSubTab,
+};
 use crate::views::diagnostics_window::DiagnosticsSnapshot;
 use crate::views::hotkeys::{HOTKEY_ROW_ORDER, HotkeyRowData, HotkeysSnapshot};
 use crate::views::settings::SettingsSnapshot;
@@ -1008,6 +1013,23 @@ struct DashboardSnapshotFlags {
     fan_controls_enabled: bool,
 }
 
+fn read_live_ram_usage() -> (Option<f64>, Option<f64>, Option<u8>) {
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `mem.dwLength` is initialized to `size_of::<MEMORYSTATUSEX>()` per Win32 docs.
+    if unsafe { GlobalMemoryStatusEx(&mut mem) }.is_ok() && mem.ullTotalPhys > 0 {
+        let total_gb = mem.ullTotalPhys as f64 / 1_073_741_824.0;
+        let used_bytes = mem.ullTotalPhys.saturating_sub(mem.ullAvailPhys);
+        let used_gb = used_bytes as f64 / 1_073_741_824.0;
+        let pct = mem.dwMemoryLoad.min(100) as u8;
+        (Some(used_gb), Some(total_gb), Some(pct))
+    } else {
+        (None, None, None)
+    }
+}
+
 fn build_dashboard_snapshot(
     state: &AppState,
     supported: &[PowerMode],
@@ -1032,6 +1054,7 @@ fn build_dashboard_snapshot(
             PowerSourceKind::Unknown => BatteryCardState::Unavailable,
         }
     };
+    let (ram_used_gb, ram_total_gb, ram_percent) = read_live_ram_usage();
     DashboardSnapshot {
         active_mode: state.active_mode,
         supported_modes: supported.to_vec(),
@@ -1101,6 +1124,9 @@ fn build_dashboard_snapshot(
         cpu_boost_percent: flags.cpu_boost_percent.min(100),
         gpu_boost_percent: flags.gpu_boost_percent.min(100),
         fan_controls_enabled: flags.fan_controls_enabled,
+        ram_used_gb,
+        ram_total_gb,
+        ram_percent,
         ..DashboardSnapshot::default()
     }
 }
@@ -4365,9 +4391,126 @@ impl AppRuntimeCore {
         }
     }
 
+    pub(super) fn for_each_keyboard_view(
+        &self,
+        mut f: impl FnMut(&mut crate::views_hw::KeyboardLightingView),
+    ) {
+        if let Some(win) = self.windows.keyboard.as_ref() {
+            win.with_view_mut(&mut f);
+            win.invalidate();
+        }
+        if let Some(dash) = self.windows.dashboard.as_ref() {
+            dash.with_view(|d| f(&mut d.keyboard.borrow_mut()));
+            dash.invalidate();
+        }
+    }
+
+    pub(super) fn read_any_keyboard_view<R>(
+        &self,
+        f: impl FnOnce(&crate::views_hw::KeyboardLightingView) -> R,
+    ) -> Option<R> {
+        if let Some(win) = self.windows.keyboard.as_ref() {
+            Some(win.with_view(f))
+        } else {
+            self.windows
+                .dashboard
+                .as_ref()
+                .map(|d| d.with_view(|dv| f(&dv.keyboard.borrow())))
+        }
+    }
+
+    fn for_each_tuning_workspace(&self, mut f: impl FnMut(&mut crate::views_hw::TuningWorkspace)) {
+        if let Some(win) = self.windows.mode_settings.as_ref() {
+            win.with_view_mut(&mut f);
+            win.sync_height_to_content();
+            win.invalidate();
+        }
+        if let Some(dash) = self.windows.dashboard.as_ref() {
+            dash.with_view(|d| f(&mut d.tuning.borrow_mut()));
+            dash.invalidate();
+        }
+    }
+
+    fn for_each_games_view(&self, mut f: impl FnMut(&mut crate::views_hw::GamesLibraryView)) {
+        if let Some(win) = self.windows.games.as_ref() {
+            win.with_view_mut(&mut f);
+            win.invalidate();
+        }
+        if let Some(dash) = self.windows.dashboard.as_ref() {
+            dash.with_view(|d| f(&mut d.games.borrow_mut()));
+            dash.invalidate();
+        }
+    }
+
+    fn for_each_settings_view(&self, mut f: impl FnMut(&mut crate::views::SettingsWindowView)) {
+        if let Some(win) = self.windows.settings.as_ref() {
+            win.with_view_mut(&mut f);
+            win.sync_height_to_content();
+            win.invalidate();
+        }
+        if let Some(dash) = self.windows.dashboard.as_ref() {
+            dash.with_view(|d| f(&mut d.settings_view.borrow_mut()));
+            dash.invalidate();
+        }
+    }
+
+    fn for_each_personalization_view(
+        &self,
+        mut f: impl FnMut(&mut crate::views::PersonalizationView),
+    ) {
+        if let Some(win) = self.windows.personalization.as_ref() {
+            win.with_view_mut(&mut f);
+            win.sync_height_to_content();
+            win.invalidate();
+        }
+        if let Some(dash) = self.windows.dashboard.as_ref() {
+            dash.with_view(|d| f(&mut d.personalization_view.borrow_mut()));
+            dash.invalidate();
+        }
+    }
+
+    fn for_each_hotkeys_view(&self, mut f: impl FnMut(&mut crate::views::HotkeysView)) {
+        if let Some(win) = self.windows.hotkeys.as_ref() {
+            win.with_view_mut(&mut f);
+            win.sync_height_to_content();
+            win.invalidate();
+        }
+        if let Some(dash) = self.windows.dashboard.as_ref() {
+            dash.with_view(|d| f(&mut d.hotkeys_view.borrow_mut()));
+            dash.invalidate();
+        }
+    }
+
+    fn for_each_diagnostics_view(
+        &self,
+        mut f: impl FnMut(&mut crate::views::DiagnosticsWindowView),
+    ) {
+        if let Some(win) = self.windows.diagnostics.as_ref() {
+            win.with_view_mut(&mut f);
+            win.sync_height_to_content();
+            win.invalidate();
+        }
+        if let Some(dash) = self.windows.dashboard.as_ref() {
+            dash.with_view(|d| f(&mut d.diagnostics_view.borrow_mut()));
+            dash.invalidate();
+        }
+    }
+
+    fn is_embedded_tab_visible(&self, tab: DashboardRailTab) -> bool {
+        self.windows.dashboard.as_ref().is_some_and(|w| {
+            w.is_visible()
+                && w.hwnd()
+                    .is_none_or(preysense_ui::window::is_window_visible_and_not_minimized)
+                && w.with_view(|d| d.active_tab() == tab)
+        })
+    }
+
     fn invalidate_artwork_path_in_views(&self, path: &str) {
         if let Some(win) = self.windows.games.as_ref() {
             win.with_view_mut(|v| v.invalidate_artwork_path(path));
+        }
+        if let Some(dash) = self.windows.dashboard.as_ref() {
+            dash.with_view(|d| d.games.borrow_mut().invalidate_artwork_path(path));
         }
         if let Some(win) = self.windows.quick_gaming.as_ref() {
             win.with_view_mut(|v| v.invalidate_artwork_path(path));
@@ -4380,6 +4523,9 @@ impl AppRuntimeCore {
     fn clear_artwork_cache_in_views(&self) {
         if let Some(win) = self.windows.games.as_ref() {
             win.with_view_mut(|v| v.clear_decoded_artwork());
+        }
+        if let Some(dash) = self.windows.dashboard.as_ref() {
+            dash.with_view(|d| d.games.borrow_mut().clear_decoded_artwork());
         }
         if let Some(win) = self.windows.quick_gaming.as_ref() {
             win.with_view_mut(|v| v.clear_decoded_artwork());
@@ -4727,22 +4873,24 @@ impl AppRuntimeCore {
                 None => (None, None),
             };
             let (favorites, swatches, saved_anims) = self.load_cached_lighting_doc();
-            if let Some(win) = self.windows.keyboard.as_ref() {
+            if self.windows.keyboard.is_some() || self.windows.dashboard.is_some() {
                 let cfg = self.store.shared_snapshot();
-                win.with_view_mut(|v| {
+                self.for_each_keyboard_view(|v| {
                     if let Some(zc) = hint_zone_count {
                         v.set_keyboard_zone_count(zc);
                     }
                     v.set_available_devices(
-                        hint_tabs.unwrap_or_else(|| vec![LightingDeviceTab::Keyboard]),
+                        hint_tabs
+                            .clone()
+                            .unwrap_or_else(|| vec![LightingDeviceTab::Keyboard]),
                     );
                     v.sync_from_lighting_config(&cfg.lighting);
-                    v.set_gallery_favorites(favorites);
+                    v.set_gallery_favorites(favorites.clone());
                     if !swatches.is_empty() {
-                        v.set_custom_swatches(swatches);
+                        v.set_custom_swatches(swatches.clone());
                     }
                     if !saved_anims.is_empty() {
-                        v.set_animation_documents(saved_anims);
+                        v.set_animation_documents(saved_anims.clone());
                     }
                 });
                 self.hydrate_saved_lighting_view();
@@ -4838,29 +4986,29 @@ impl AppRuntimeCore {
                     .collect()
             })
             .unwrap_or_default();
-        if let Some(win) = self.windows.keyboard.as_ref() {
-            win.with_view_mut(|v| {
-                v.set_available_devices(tabs);
+        if self.windows.keyboard.is_some() || self.windows.dashboard.is_some() {
+            self.for_each_keyboard_view(|v| {
+                v.set_available_devices(tabs.clone());
                 v.set_keyboard_zone_count(kb_zone_count);
-                v.set_hardware_effects(hw_effects);
-                v.set_hardware_effect_speed_caps(hw_speed_caps);
-                v.set_hardware_effect_direction_flags(hw_direction_flags);
+                v.set_hardware_effects(hw_effects.clone());
+                v.set_hardware_effect_speed_caps(hw_speed_caps.clone());
+                v.set_hardware_effect_direction_flags(hw_direction_flags.clone());
                 for (tab, info) in [
-                    (LightingDeviceTab::TurboKey, turbo_dev),
-                    (LightingDeviceTab::CoverLogo, logo_dev),
-                    (LightingDeviceTab::LightBar, bar_dev),
+                    (LightingDeviceTab::TurboKey, turbo_dev.as_ref()),
+                    (LightingDeviceTab::CoverLogo, logo_dev.as_ref()),
+                    (LightingDeviceTab::LightBar, bar_dev.as_ref()),
                 ] {
                     if let Some(info) = info {
                         v.set_secondary_device(tab, info);
                     }
                 }
                 v.sync_from_lighting_config(&cfg.lighting);
-                v.set_gallery_favorites(favorites);
+                v.set_gallery_favorites(favorites.clone());
                 if !swatches.is_empty() {
-                    v.set_custom_swatches(swatches);
+                    v.set_custom_swatches(swatches.clone());
                 }
                 if !saved_anims.is_empty() {
-                    v.set_animation_documents(saved_anims);
+                    v.set_animation_documents(saved_anims.clone());
                 }
             });
             self.hydrate_saved_lighting_view();
@@ -5038,33 +5186,55 @@ impl AppRuntimeCore {
         if self.suspended {
             return None;
         }
-        let animating = self.windows.keyboard.as_ref().is_some_and(|w| {
+        let check_kb = |v: &crate::views_hw::KeyboardLightingView| {
+            v.needs_animation_tick()
+                || (v.shows_live_keyboard()
+                    && self
+                        .lighting_host
+                        .as_ref()
+                        .is_some_and(LightingHost::is_continuous_effect_active))
+        };
+        let kb_animating = self.windows.keyboard.as_ref().is_some_and(|w| {
             w.is_visible()
                 && w.hwnd()
                     .is_none_or(preysense_ui::window::is_window_visible_and_not_minimized)
-                && w.with_view(|v| {
-                    v.needs_animation_tick()
-                        || (v.shows_live_keyboard()
-                            && self
-                                .lighting_host
-                                .as_ref()
-                                .is_some_and(LightingHost::is_continuous_effect_active))
-                })
+                && w.with_view(check_kb)
         });
-        if !animating {
+        let dash_animating = self.is_embedded_tab_visible(DashboardRailTab::Lighting)
+            && self
+                .windows
+                .dashboard
+                .as_ref()
+                .is_some_and(|d| d.with_view(|dv| check_kb(&dv.keyboard.borrow())));
+        if !kb_animating && !dash_animating {
             return None;
         }
-        let interval = self
+        let playing_editor = self
             .windows
             .keyboard
             .as_ref()
-            .filter(|w| w.is_visible() && w.with_view(|v| v.editor.playing))
-            .map_or(LIGHTING_ANIM_INTERVAL, |_| {
-                LIGHTING_EDITOR_PLAYBACK_INTERVAL
-            });
-        if self.windows.keyboard.as_ref().is_some_and(|w| {
+            .is_some_and(|w| w.is_visible() && w.with_view(|v| v.editor.playing))
+            || (self.is_embedded_tab_visible(DashboardRailTab::Lighting)
+                && self
+                    .windows
+                    .dashboard
+                    .as_ref()
+                    .is_some_and(|d| d.with_view(|dv| dv.keyboard.borrow().editor.playing)));
+        let interval = if playing_editor {
+            LIGHTING_EDITOR_PLAYBACK_INTERVAL
+        } else {
+            LIGHTING_ANIM_INTERVAL
+        };
+        let uninit = self.windows.keyboard.as_ref().is_some_and(|w| {
             w.with_view(|v| v.needs_animation_tick() && v.has_uninitialized_animation())
-        }) {
+        }) || (self.is_embedded_tab_visible(DashboardRailTab::Lighting)
+            && self.windows.dashboard.as_ref().is_some_and(|d| {
+                d.with_view(|dv| {
+                    let kb = dv.keyboard.borrow();
+                    kb.needs_animation_tick() && kb.has_uninitialized_animation()
+                })
+            }));
+        if uninit {
             return Some(now);
         }
         Some(
@@ -5090,36 +5260,52 @@ impl AppRuntimeCore {
         if now < deadline {
             return;
         }
-        let interval = self
+        let playing_editor = self
             .windows
             .keyboard
             .as_ref()
-            .filter(|w| w.is_visible() && w.with_view(|v| v.editor.playing))
-            .map_or(LIGHTING_ANIM_INTERVAL, |_| {
-                LIGHTING_EDITOR_PLAYBACK_INTERVAL
-            });
+            .is_some_and(|w| w.is_visible() && w.with_view(|v| v.editor.playing))
+            || (self.is_embedded_tab_visible(DashboardRailTab::Lighting)
+                && self
+                    .windows
+                    .dashboard
+                    .as_ref()
+                    .is_some_and(|d| d.with_view(|dv| dv.keyboard.borrow().editor.playing)));
+        let interval = if playing_editor {
+            LIGHTING_EDITOR_PLAYBACK_INTERVAL
+        } else {
+            LIGHTING_ANIM_INTERVAL
+        };
         self.last_lighting_anim_tick = Some(if now.duration_since(deadline) >= interval {
             now
         } else {
             deadline
         });
         let now_ms = now_ns() / 1_000_000;
-        if let Some(win) = self.windows.keyboard.as_ref() {
-            let changed = win.with_view_mut(|v| {
-                if v.shows_live_keyboard()
-                    && let Some(cells) = self
-                        .lighting_host
-                        .as_ref()
-                        .and_then(LightingHost::live_keyboard_frame)
-                {
-                    v.display_keyboard_frame(&cells)
-                } else {
-                    v.tick_animation(now_ms)
-                }
-            });
-            if changed {
-                win.invalidate();
+        let live_cells = self
+            .lighting_host
+            .as_ref()
+            .and_then(LightingHost::live_keyboard_frame);
+        let tick_view = |v: &mut crate::views_hw::KeyboardLightingView| {
+            if v.shows_live_keyboard()
+                && let Some(cells) = live_cells.as_ref()
+            {
+                v.display_keyboard_frame(cells)
+            } else {
+                v.tick_animation(now_ms)
             }
+        };
+        if let Some(win) = self.windows.keyboard.as_ref()
+            && win.is_visible()
+            && win.with_view_mut(tick_view)
+        {
+            win.invalidate();
+        }
+        if self.is_embedded_tab_visible(DashboardRailTab::Lighting)
+            && let Some(dash) = self.windows.dashboard.as_ref()
+            && dash.with_view(|dv| tick_view(&mut dv.keyboard.borrow_mut()))
+        {
+            dash.invalidate();
         }
     }
 
@@ -5427,6 +5613,9 @@ impl AppRuntimeCore {
                 if let Some(win) = self.windows.games.as_ref() {
                     win.invalidate();
                 }
+                if let Some(dash) = self.windows.dashboard.as_ref() {
+                    dash.invalidate();
+                }
                 if let Some(win) = self.windows.game_config.as_ref() {
                     win.invalidate();
                 }
@@ -5483,7 +5672,9 @@ impl AppRuntimeCore {
             if rev != self.last_lighting_devices_rev {
                 self.last_lighting_devices_rev = rev;
                 self.sync_lighting_devices_to_view();
-                if self.windows.is_visible(WindowSurfaceId::Diagnostics) {
+                if self.windows.is_visible(WindowSurfaceId::Diagnostics)
+                    || self.windows.dashboard.is_some()
+                {
                     self.sync_open_window_snapshots(WindowSurfaceId::Diagnostics);
                 }
             }
@@ -5493,7 +5684,14 @@ impl AppRuntimeCore {
             && !win.is_exiting()
         {
             win.with_view_mut(|v| v.set_preview_active(false));
-            self.last_lighting_anim_tick = None;
+            if !self.is_embedded_tab_visible(DashboardRailTab::Lighting) {
+                self.last_lighting_anim_tick = None;
+            }
+        }
+        if !self.is_embedded_tab_visible(DashboardRailTab::Lighting)
+            && let Some(dash) = self.windows.dashboard.as_ref()
+        {
+            dash.with_view(|d| d.keyboard.borrow_mut().set_preview_active(false));
         }
     }
 
@@ -5685,8 +5883,9 @@ impl AppRuntimeCore {
             if self.tuning_probe_wake_pending {
                 self.request_tuning_probe_with_wake(true);
             }
-            let mode_settings_visible = self.windows.is_visible(WindowSurfaceId::ModeSettings)
-                && self.windows.mode_settings.is_some();
+            let mode_settings_visible = (self.windows.is_visible(WindowSurfaceId::ModeSettings)
+                && self.windows.mode_settings.is_some())
+                || self.windows.dashboard.is_some();
             let quick_gaming_visible = self.windows.is_visible(WindowSurfaceId::QuickGaming)
                 && self.windows.quick_gaming.is_some();
             let shared_cfg = (mode_settings_visible || quick_gaming_visible)
@@ -5709,30 +5908,26 @@ impl AppRuntimeCore {
                             .map(|m| (m.pl1_watts, m.pl2_watts))
                     })
                     .unwrap_or((None, None));
-                if let Some(win) = self.windows.mode_settings.as_ref() {
-                    win.with_view_mut(|v| {
-                        v.tuning.on_battery = on_battery;
-                        v.tuning.factory_pl1_readout_watts = factory_pl1;
-                        v.tuning.factory_pl2_readout_watts = factory_pl2;
-                        v.tuning.set_factory_tau(factory_tau);
-                        if !v.tuning.unsaved_draft && !v.tuning.tau_slider.debounce.is_drag_active()
-                        {
-                            v.tuning
-                                .set_tau_seconds(tuning.tau_seconds.as_option().copied());
-                        }
-                        let effective_gpu_cap = if v.tuning.unsaved_draft {
-                            Some(v.tuning.gpu_power_cap.draft_value.round().max(1.0) as u32)
-                        } else {
-                            gpu_cap
-                        };
-                        v.tuning.set_gpu_power_cap_range(
-                            gpu_range.map(|(lo, _)| lo.max(1) as u32),
-                            gpu_range.map(|(_, hi)| hi.max(1) as u32),
-                            effective_gpu_cap,
-                        );
-                    });
-                    win.invalidate();
-                }
+                self.for_each_tuning_workspace(|v| {
+                    v.tuning.on_battery = on_battery;
+                    v.tuning.factory_pl1_readout_watts = factory_pl1;
+                    v.tuning.factory_pl2_readout_watts = factory_pl2;
+                    v.tuning.set_factory_tau(factory_tau);
+                    if !v.tuning.unsaved_draft && !v.tuning.tau_slider.debounce.is_drag_active() {
+                        v.tuning
+                            .set_tau_seconds(tuning.tau_seconds.as_option().copied());
+                    }
+                    let effective_gpu_cap = if v.tuning.unsaved_draft {
+                        Some(v.tuning.gpu_power_cap.draft_value.round().max(1.0) as u32)
+                    } else {
+                        gpu_cap
+                    };
+                    v.tuning.set_gpu_power_cap_range(
+                        gpu_range.map(|(lo, _)| lo.max(1) as u32),
+                        gpu_range.map(|(_, hi)| hi.max(1) as u32),
+                        effective_gpu_cap,
+                    );
+                });
             }
             self.sync_open_thermal_limit_snapshots();
             if quick_gaming_visible && let Some(cfg) = shared_cfg.as_deref() {
@@ -5911,12 +6106,9 @@ impl AppRuntimeCore {
                 ) => {
                     if revision == self.boot_animation_gen {
                         self.pending_boot_animation = None;
-                        if let Some(win) = self.windows.personalization.as_ref() {
-                            win.with_view_mut(|v| {
-                                v.set_boot_animation_state(enabled, cap);
-                            });
-                            win.invalidate();
-                        }
+                        self.for_each_personalization_view(|v| {
+                            v.set_boot_animation_state(enabled, cap);
+                        });
                     }
                 }
                 (
@@ -6093,8 +6285,8 @@ impl AppRuntimeCore {
     fn poll_startup_boot_and_epo_queries(&mut self, allow_hw_sync: bool) {
         if let Some(result) = take_ready(&mut self.boot_animation_rx)
             && self.pending_boot_animation.is_none()
-            && self.windows.is_visible(WindowSurfaceId::Personalization)
-            && let Some(win) = self.windows.personalization.as_ref()
+            && (self.windows.is_visible(WindowSurfaceId::Personalization)
+                || self.windows.dashboard.is_some())
         {
             let (enabled, cap) = match result {
                 Ok(value) => (Some(value), RuntimeCapabilityState::Available),
@@ -6103,10 +6295,9 @@ impl AppRuntimeCore {
                 }
                 Err(_) => (None, RuntimeCapabilityState::Unavailable),
             };
-            win.with_view_mut(|v| {
+            self.for_each_personalization_view(|v| {
                 v.set_boot_animation_state(enabled, cap);
             });
-            win.invalidate();
         }
         if let Some(result) = self.startup_query.take() {
             let was_write = std::mem::take(&mut self.startup_query_is_write);
@@ -6137,7 +6328,9 @@ impl AppRuntimeCore {
                     }
                 }
             }
-            if self.windows.is_visible(WindowSurfaceId::Settings) {
+            if self.windows.is_visible(WindowSurfaceId::Settings)
+                || self.windows.dashboard.is_some()
+            {
                 self.sync_open_window_snapshots(WindowSurfaceId::Settings);
             }
         }
@@ -6148,20 +6341,18 @@ impl AppRuntimeCore {
             self.epo_probe = Some(probe);
             if !self.epo_action_query.pending() {
                 if self.windows.is_visible(WindowSurfaceId::ModeSettings)
-                    && let Some(win) = self.windows.mode_settings.as_ref()
+                    || self.windows.dashboard.is_some()
                 {
                     let ui = self.epo_ui();
-                    win.with_view_mut(|v| {
+                    self.for_each_tuning_workspace(|v| {
                         let t = &mut v.tuning;
                         t.intel_epo_supported = ui.supported;
                         t.intel_epo_blocking = ui.blocking;
                         t.intel_epo_ownership_enabled = ui.ownership_enabled;
                         t.intel_epo_override_stale = ui.override_stale;
-                        t.intel_epo_conflict_warning = ui.warning;
-                        t.intel_epo_status_text = ui.status_text;
+                        t.intel_epo_conflict_warning = ui.warning.clone();
+                        t.intel_epo_status_text = ui.status_text.clone();
                     });
-                    win.sync_height_to_content();
-                    win.invalidate();
                 }
                 if self.windows.is_visible(WindowSurfaceId::TuningSettings)
                     && let Some(win) = self.windows.tuning_settings.as_ref()
@@ -6180,10 +6371,10 @@ impl AppRuntimeCore {
             }
         }
         if let Some(probe) = self.boot_query.take()
-            && self.windows.is_visible(WindowSurfaceId::Personalization)
-            && let Some(win) = self.windows.personalization.as_ref()
+            && (self.windows.is_visible(WindowSurfaceId::Personalization)
+                || self.windows.dashboard.is_some())
         {
-            win.with_view_mut(|v| {
+            self.for_each_personalization_view(|v| {
                 let s = &mut v.snapshot;
                 s.boot_logo_capability = probe.capability;
                 s.boot_logo_format = probe.active_format.map(|f| f.label().to_owned());
@@ -6194,13 +6385,11 @@ impl AppRuntimeCore {
                 s.boot_logo_max_dimensions = (probe.max_width > 0 && probe.max_height > 0)
                     .then_some((probe.max_width, probe.max_height));
                 s.boot_logo_status = if probe.capability != RuntimeCapabilityState::Available {
-                    probe.reason
+                    probe.reason.clone()
                 } else {
                     None
                 };
             });
-            win.sync_height_to_content();
-            win.invalidate();
         }
     }
 
@@ -6305,14 +6494,10 @@ impl AppRuntimeCore {
     }
 
     fn set_intel_epo_error_on_open_views(&mut self, err: &str) {
-        if let Some(win) = self.windows.mode_settings.as_ref() {
-            win.with_view_mut(|v| {
-                v.tuning.intel_epo_conflict_warning = Some(err.to_owned());
-                v.tuning.intel_epo_status_text = err.to_owned();
-            });
-            win.sync_height_to_content();
-            win.invalidate();
-        }
+        self.for_each_tuning_workspace(|v| {
+            v.tuning.intel_epo_conflict_warning = Some(err.to_owned());
+            v.tuning.intel_epo_status_text = err.to_owned();
+        });
         if let Some(win) = self.windows.tuning_settings.as_ref() {
             win.with_view_mut(|v| {
                 v.intel_epo_status_text = err.to_owned();
@@ -8184,15 +8369,14 @@ impl AppRuntimeCore {
             return;
         };
         if self.windows.is_visible(WindowSurfaceId::ModeSettings)
-            && let Some(win) = self.windows.mode_settings.as_ref()
+            || self.windows.dashboard.is_some()
         {
-            win.with_view_mut(|v| {
+            self.for_each_tuning_workspace(|v| {
                 if !v.tuning.unsaved_draft {
                     v.tuning
                         .set_thermal_limit_status(status, Some(p.effective_celsius));
                 }
             });
-            win.invalidate();
         }
     }
 
@@ -8202,6 +8386,11 @@ impl AppRuntimeCore {
             WindowSurfaceId::Dashboard => {
                 if self.windows.mode_settings.as_ref().is_some_and(|w| {
                     w.is_visible() && w.with_view(|v| v.selected_mode() != self.state.active_mode)
+                }) || self.windows.dashboard.as_ref().is_some_and(|d| {
+                    d.with_view(|v| {
+                        v.active_tab() == DashboardRailTab::Scenario
+                            && v.tuning.borrow().selected_mode() != self.state.active_mode
+                    })
                 }) {
                     self.sync_open_window_snapshots(WindowSurfaceId::ModeSettings);
                 }
@@ -8273,15 +8462,13 @@ impl AppRuntimeCore {
                 }
             }
             WindowSurfaceId::Settings => {
-                if let Some(win) = self.windows.settings.as_ref() {
+                if self.windows.settings.is_some() || self.windows.dashboard.is_some() {
                     let snap = self.build_settings_snapshot(&cfg);
-                    win.with_view_mut(|v| v.set_snapshot(snap));
-                    win.sync_height_to_content();
-                    win.invalidate();
+                    self.for_each_settings_view(|v| v.set_snapshot(snap.clone()));
                 }
             }
             WindowSurfaceId::Hotkeys => {
-                if let Some(win) = self.windows.hotkeys.as_ref() {
+                if self.windows.hotkeys.is_some() || self.windows.dashboard.is_some() {
                     let rows = HOTKEY_ROW_ORDER
                         .into_iter()
                         .map(|(action, _)| {
@@ -8318,24 +8505,22 @@ impl AppRuntimeCore {
                         ),
                         ..HotkeysSnapshot::default()
                     };
-                    win.with_view_mut(|v| v.snapshot = snap);
-                    win.sync_height_to_content();
-                    win.invalidate();
+                    self.for_each_hotkeys_view(|v| v.snapshot = snap.clone());
                 }
             }
             WindowSurfaceId::Personalization => {
-                if let Some(win) = self.windows.personalization.as_ref() {
+                if self.windows.personalization.is_some() || self.windows.dashboard.is_some() {
                     let glass_accent_hex = if cfg.general.accent_mode == AccentColorMode::Custom {
                         cfg.general.custom_accent_color.clone()
                     } else {
                         "#00AEC7".to_owned()
                     };
-                    win.with_view_mut(|v| {
+                    self.for_each_personalization_view(|v| {
                         let snap = &mut v.snapshot;
                         snap.theme = self.state.theme;
                         snap.custom_palette.clone_from(&cfg.general.custom_theme);
                         snap.temperature_unit = self.state.temperature_unit;
-                        snap.glass_accent_hex = glass_accent_hex;
+                        snap.glass_accent_hex = glass_accent_hex.clone();
                         snap.glass_supported = is_glass_backdrop_supported();
                         snap.reduced_motion = self.reduced_motion;
                         if let Some(pending) = self.pending_boot_animation {
@@ -8343,8 +8528,6 @@ impl AppRuntimeCore {
                         }
                         v.sync_glass_accent_from_snapshot();
                     });
-                    win.sync_height_to_content();
-                    win.invalidate();
                 }
             }
             WindowSurfaceId::Battery => {
@@ -8405,7 +8588,7 @@ impl AppRuntimeCore {
                 {
                     let _ = host.request_discovery();
                 }
-                if self.windows.diagnostics.is_some() {
+                if self.windows.diagnostics.is_some() || self.windows.dashboard.is_some() {
                     let report = self.build_diagnostics_report();
                     let collected = format_local_human_timestamp();
                     self.last_diagnostics_report = Some(report.clone());
@@ -8419,11 +8602,7 @@ impl AppRuntimeCore {
                         log_size_text: format!("{} KB", log_bytes / 1024),
                         ..DiagnosticsSnapshot::default()
                     };
-                    if let Some(win) = self.windows.diagnostics.as_ref() {
-                        win.with_view_mut(|v| v.apply_report_snapshot(snap));
-                        win.sync_height_to_content();
-                        win.invalidate();
-                    }
+                    self.for_each_diagnostics_view(|v| v.apply_report_snapshot(snap.clone()));
                 }
             }
             WindowSurfaceId::Update => {
@@ -8435,7 +8614,7 @@ impl AppRuntimeCore {
                 }
             }
             WindowSurfaceId::ModeSettings => {
-                if self.windows.mode_settings.is_none() {
+                if self.windows.mode_settings.is_none() && self.windows.dashboard.is_none() {
                     return;
                 }
                 let active_mode = self.tuning_selected_mode.unwrap_or(self.state.active_mode);
@@ -8540,9 +8719,9 @@ impl AppRuntimeCore {
                 let adapter_presets = self.active_adapter_preset_watts();
                 let source = self.live_mode_power_source();
                 let on_battery = source == PowerSourceKind::Battery;
-                if let Some(win) = self.windows.mode_settings.as_ref() {
+                if self.windows.mode_settings.is_some() || self.windows.dashboard.is_some() {
                     let reduced = self.reduced_motion;
-                    win.with_view_mut(|v| {
+                    self.for_each_tuning_workspace(|v| {
                         v.set_available_modes(
                             preysense_core::cpu::profile_manager::get_available_modes(
                                 &self.supported_modes,
@@ -8557,7 +8736,7 @@ impl AppRuntimeCore {
                         v.set_reduced_motion(reduced);
                         v.factory_pl1_readout_watts = factory_pl1_readout;
                         v.factory_pl2_readout_watts = factory_pl2_readout;
-                        v.set_factory_tau(factory_tau_by_mode);
+                        v.set_factory_tau(factory_tau_by_mode.clone());
                         v.on_battery = on_battery;
                         if !keep_unsaved_tuning {
                             if let Some((status, p)) = prochot_status_for_view {
@@ -8587,15 +8766,15 @@ impl AppRuntimeCore {
                             gpu_range.map(|(_, hi)| hi.max(1) as u32),
                             effective_gpu_cap,
                         );
-                        v.set_adapter_presets(adapter_presets, adapter_watts_effective);
+                        v.set_adapter_presets(adapter_presets.clone(), adapter_watts_effective);
                         v.intel_epo_supported = epo_ui.supported;
                         v.intel_epo_blocking = epo_ui.blocking;
                         if !self.epo_action_query.pending() {
                             v.intel_epo_ownership_enabled = epo_ui.ownership_enabled;
                         }
                         v.intel_epo_override_stale = epo_ui.override_stale;
-                        v.intel_epo_conflict_warning = epo_ui.warning;
-                        v.intel_epo_status_text = epo_ui.status_text;
+                        v.intel_epo_conflict_warning = epo_ui.warning.clone();
+                        v.intel_epo_status_text = epo_ui.status_text.clone();
                         v.sync_locale(&ctx);
                     });
                 }
@@ -8783,9 +8962,9 @@ impl AppRuntimeCore {
                     temperature_unit: self.state.temperature_unit,
                     ..HwViewContext::default()
                 };
-                if let Some(win) = self.windows.mode_settings.as_ref() {
+                if self.windows.mode_settings.is_some() || self.windows.dashboard.is_some() {
                     let reduced = self.reduced_motion;
-                    win.with_view_mut(|v| {
+                    self.for_each_tuning_workspace(|v| {
                         let v = &mut v.fans;
                         v.set_reduced_motion(reduced);
                         let keep_unsaved_custom =
@@ -8799,8 +8978,8 @@ impl AppRuntimeCore {
                         }
                         v.fan_method = fan_method;
                         v.apply_hardware_capabilities(factory_caps.as_ref(), supports_coolboost);
-                        v.set_factory_tables_by_mode(factory_tables, factory_caps.as_ref());
-                        v.set_rom_curves_by_mode(rom_curves);
+                        v.set_factory_tables_by_mode(factory_tables.clone(), factory_caps.as_ref());
+                        v.set_rom_curves_by_mode(rom_curves.clone());
                         if !keep_unsaved_custom {
                             v.load_profile_points(fan);
                         }
@@ -8815,8 +8994,6 @@ impl AppRuntimeCore {
                             .set_value_from_code(f64::from(gpu_boost.unwrap_or(0)));
                         v.sync_locale(&ctx);
                     });
-                    win.sync_height_to_content();
-                    win.invalidate();
                 }
             }
             WindowSurfaceId::Keyboard => {
@@ -8838,8 +9015,8 @@ impl AppRuntimeCore {
                     .unwrap_or("#00AEC7");
                 let mode_preview_rgb = preysense_ui::theme::Rgba::from_hex(mode_hex)
                     .map(|c| preysense_contracts::LightingRgb::new(c.r, c.g, c.b));
-                if let Some(win) = self.windows.keyboard.as_ref() {
-                    win.with_view_mut(|v| {
+                if self.windows.keyboard.is_some() || self.windows.dashboard.is_some() {
+                    self.for_each_keyboard_view(|v| {
                         v.keyboard_off = off;
                         v.sync_all_zones = sync_zones;
                         v.auto_color = auto_color;
@@ -8854,14 +9031,23 @@ impl AppRuntimeCore {
                 }
             }
             WindowSurfaceId::Games => {
-                if let Some(win) = self.windows.games.as_ref() {
+                if self.windows.games.is_some() || self.windows.dashboard.is_some() {
                     let sort = self.state.game_sort;
-                    win.with_view_mut(|v| {
+                    let show_games_win =
+                        self.windows.games.as_ref().is_some_and(|w| w.is_visible());
+                    let show_dash_games = self.is_embedded_tab_visible(DashboardRailTab::Games);
+                    self.for_each_games_view(|v| {
                         v.set_sort_order(sort);
                         v.hydrate_from_config_profiles(&cfg.games.profiles);
-                        v.set_visible(true);
                     });
-                    win.invalidate();
+                    if show_games_win && let Some(win) = self.windows.games.as_ref() {
+                        win.with_view_mut(|v| v.set_visible(true));
+                        win.invalidate();
+                    }
+                    if show_dash_games && let Some(dash) = self.windows.dashboard.as_ref() {
+                        dash.with_view(|d| d.games.borrow_mut().set_visible(true));
+                        dash.invalidate();
+                    }
                 }
                 let missing_ids: Vec<String> = cfg
                     .games
@@ -9045,16 +9231,28 @@ impl AppRuntimeCore {
                     })
                     .collect();
                 if let Some(win) = self.windows.metrics.as_ref() {
+                    let s = slots.clone();
                     win.with_view_mut(|v| {
                         // Read-only sync: write fields directly so opening never emits write actions.
+                        v.overlay_enabled = enabled;
+                        if !s.is_empty() {
+                            v.slots = s;
+                        }
+                        sync_overlay_settings_view(&mut v.settings, &cfg.overlay, &ctx);
+                    });
+                    win.sync_height_to_content();
+                    win.invalidate();
+                }
+                if let Some(dash) = self.windows.dashboard.as_ref() {
+                    dash.with_view(|d| {
+                        let mut v = d.metrics.borrow_mut();
                         v.overlay_enabled = enabled;
                         if !slots.is_empty() {
                             v.slots = slots;
                         }
                         sync_overlay_settings_view(&mut v.settings, &cfg.overlay, &ctx);
                     });
-                    win.sync_height_to_content();
-                    win.invalidate();
+                    dash.invalidate();
                 }
             }
             _ => {}
@@ -9143,6 +9341,15 @@ impl AppRuntimeCore {
         self.refresh_telemetry_for_demand(demand);
         self.last_telemetry_poll = Some(Instant::now());
         self.sync_open_window_snapshots(WindowSurfaceId::Dashboard);
+        self.sync_open_window_snapshots(WindowSurfaceId::ModeSettings);
+        self.sync_lighting_devices_to_view();
+        self.sync_open_window_snapshots(WindowSurfaceId::Keyboard);
+        self.sync_open_window_snapshots(WindowSurfaceId::Metrics);
+        self.sync_open_window_snapshots(WindowSurfaceId::Games);
+        self.sync_open_window_snapshots(WindowSurfaceId::Settings);
+        self.sync_open_window_snapshots(WindowSurfaceId::Personalization);
+        self.sync_open_window_snapshots(WindowSurfaceId::Hotkeys);
+        self.sync_open_window_snapshots(WindowSurfaceId::Diagnostics);
     }
 
     fn build_settings_snapshot(
@@ -9456,17 +9663,32 @@ impl AppRuntimeCore {
             }
             TrayEvent::ShortcutCaptured(shortcut) => {
                 self.pending_capture_cmd = Some(None);
-                if let Some((action, predator_chord)) = self.recording_hotkey.take()
-                    && let Some(win) = self.windows.hotkeys.as_ref()
-                {
-                    let follow_up = win.with_view_mut(|v| {
-                        if v.is_recording_for(action, predator_chord) {
-                            v.apply_captured_key(action, predator_chord, shortcut)
-                        } else {
-                            None
+                if let Some((action, predator_chord)) = self.recording_hotkey.take() {
+                    let mut follow_up = None;
+                    if let Some(win) = self.windows.hotkeys.as_ref() {
+                        follow_up = win.with_view_mut(|v| {
+                            if v.is_recording_for(action, predator_chord) {
+                                v.apply_captured_key(action, predator_chord, shortcut)
+                            } else {
+                                None
+                            }
+                        });
+                        win.invalidate();
+                    }
+                    if let Some(dash) = self.windows.dashboard.as_ref() {
+                        let embedded_follow = dash.with_view(|d| {
+                            let mut v = d.hotkeys_view.borrow_mut();
+                            if v.is_recording_for(action, predator_chord) {
+                                v.apply_captured_key(action, predator_chord, shortcut)
+                            } else {
+                                None
+                            }
+                        });
+                        if follow_up.is_none() {
+                            follow_up = embedded_follow;
                         }
-                    });
-                    win.invalidate();
+                        dash.invalidate();
+                    }
                     if let Some(next_action) = follow_up {
                         return self.handle_view_action(next_action);
                     }
@@ -9526,6 +9748,115 @@ impl AppRuntimeCore {
             ViewAction::OpenWindow(id) => {
                 self.open_window(id);
             }
+            ViewAction::SelectDashboardTab(tab) => {
+                if let Some(dash) = self.windows.dashboard.as_ref() {
+                    dash.with_view_mut(|v| v.set_active_tab(tab));
+                    dash.invalidate();
+                }
+                match tab {
+                    DashboardRailTab::Home => {
+                        self.sync_open_window_snapshots(WindowSurfaceId::Dashboard);
+                    }
+                    DashboardRailTab::Scenario => {
+                        if !self.simulate_mode {
+                            self.request_frequency_limits();
+                            self.factory_limits_retry_after = None;
+                            self.tuning_probe = TuningProbe::default();
+                            self.request_tuning_probe();
+                            self.request_epo_probe();
+                            self.request_cool_boost_probe();
+                        }
+                        self.sync_open_window_snapshots(WindowSurfaceId::ModeSettings);
+                    }
+                    DashboardRailTab::Lighting => {
+                        if !self.simulate_mode
+                            && let Some(host) = self.ensure_lighting_host()
+                            && host.discovered_devices().is_none()
+                        {
+                            let _ = host.request_discovery();
+                        }
+                        self.sync_lighting_devices_to_view();
+                        self.sync_open_window_snapshots(WindowSurfaceId::Keyboard);
+                    }
+                    DashboardRailTab::Monitoring => {
+                        let _ = self.sync_telemetry_demand();
+                        self.sync_open_window_snapshots(WindowSurfaceId::Metrics);
+                    }
+                    DashboardRailTab::Games => {
+                        self.sync_open_window_snapshots(WindowSurfaceId::Games);
+                    }
+                    DashboardRailTab::Settings => {
+                        let active_sub = self
+                            .windows
+                            .dashboard
+                            .as_ref()
+                            .map(|d| d.with_view(|v| v.settings_sub_tab()))
+                            .unwrap_or_default();
+                        let _ =
+                            self.handle_view_action(ViewAction::SelectSettingsSubTab(active_sub));
+                    }
+                }
+            }
+            ViewAction::SelectSettingsSubTab(sub) => {
+                if let Some(dash) = self.windows.dashboard.as_ref() {
+                    dash.with_view_mut(|v| {
+                        v.set_active_tab(DashboardRailTab::Settings);
+                        v.set_settings_sub_tab(sub);
+                    });
+                    dash.invalidate();
+                }
+                match sub {
+                    SettingsSubTab::General => {
+                        if !self.simulate_mode {
+                            if !self.startup_query.pending() {
+                                self.startup_query
+                                    .request_cancellable(self.tray_hwnd_raw, |cancel| {
+                                        startup_task_cancellable(None, cancel)
+                                    });
+                            }
+                            if self
+                                .store
+                                .read(|cfg| cfg.display.lcd_overdrive_supported.is_absent())
+                            {
+                                self.request_lcd_overdrive_probe();
+                            }
+                        }
+                        self.sync_open_window_snapshots(WindowSurfaceId::Settings);
+                    }
+                    SettingsSubTab::Personalization => {
+                        if !self.simulate_mode {
+                            self.boot_query
+                                .request(self.tray_hwnd_raw, probe_boot_logo_capability);
+                            if let HardwareBackendSlot::Production {
+                                runtime,
+                                events,
+                                identity_loaded,
+                            } = &mut self.backend
+                            {
+                                HardwareBackendSlot::ensure_production_identity(
+                                    &self.store,
+                                    runtime,
+                                    events,
+                                    identity_loaded,
+                                );
+                                self.boot_animation_rx =
+                                    Some(runtime.query(|rt| rt.read_boot_animation_and_sound()));
+                            }
+                        }
+                        self.sync_open_window_snapshots(WindowSurfaceId::Personalization);
+                    }
+                    SettingsSubTab::Hotkeys => {
+                        self.sync_open_window_snapshots(WindowSurfaceId::Hotkeys);
+                    }
+                    SettingsSubTab::Diagnostics => {
+                        self.factory_limits_retry_after = None;
+                        self.sync_open_window_snapshots(WindowSurfaceId::Diagnostics);
+                    }
+                }
+            }
+            ViewAction::Hw(hw_action) => {
+                self.handle_hw_view_action(hw_action);
+            }
             ViewAction::QuitApplication => {
                 return true;
             }
@@ -9554,7 +9885,13 @@ impl AppRuntimeCore {
                             .is_some_and(|s| !s.is_empty()),
                     };
                     if has_curve_authority && !has_saved_curve {
-                        self.open_window(WindowSurfaceId::ModeSettings);
+                        if self.windows.is_visible(WindowSurfaceId::Dashboard) {
+                            let _ = self.handle_view_action(ViewAction::SelectDashboardTab(
+                                DashboardRailTab::Scenario,
+                            ));
+                        } else {
+                            self.open_window(WindowSurfaceId::ModeSettings);
+                        }
                         return false;
                     }
                     if !has_curve_authority && cpu_boost.is_none() && gpu_boost.is_none() {
@@ -10286,7 +10623,17 @@ impl AppRuntimeCore {
                     .windows
                     .personalization
                     .as_ref()
-                    .and_then(|w| w.with_view(|v| v.snapshot.boot_animation_enabled));
+                    .and_then(|w| w.with_view(|v| v.snapshot.boot_animation_enabled))
+                    .or_else(|| {
+                        self.windows.dashboard.as_ref().and_then(|d| {
+                            d.with_view(|v| {
+                                v.personalization_view
+                                    .borrow()
+                                    .snapshot
+                                    .boot_animation_enabled
+                            })
+                        })
+                    });
                 if let Some(path) = {
                     let _guard = self.auto_hide_scope.enter();
                     self.backend
@@ -10299,26 +10646,19 @@ impl AppRuntimeCore {
                                 .esp_oem_dir
                                 .map(|dir| dir.join(info.format.target_file_name()))
                                 .or(Some(path));
-                            if let Some(win) = self.windows.personalization.as_ref() {
-                                win.with_view_mut(|v| {
-                                    v.snapshot.boot_logo_format =
-                                        Some(info.format.label().to_owned());
-                                    v.snapshot.boot_logo_path = applied_path;
-                                    v.snapshot.boot_logo_status =
-                                        Some("Restart to apply".to_owned());
-                                });
-                                win.invalidate();
-                            }
+                            self.for_each_personalization_view(|v| {
+                                v.snapshot.boot_logo_format = Some(info.format.label().to_owned());
+                                v.snapshot.boot_logo_path = applied_path.clone();
+                                v.snapshot.boot_logo_status = Some("Restart to apply".to_owned());
+                            });
                         }
                         Err(err) => {
                             self.log
                                 .logger()
                                 .warn(&format!("Custom boot logo apply rejected: {err}"));
-                            if let Some(win) = self.windows.personalization.as_ref() {
-                                win.with_view_mut(|v| {
-                                    v.snapshot.boot_logo_status = Some(err);
-                                });
-                            }
+                            self.for_each_personalization_view(|v| {
+                                v.snapshot.boot_logo_status = Some(err.clone());
+                            });
                         }
                     }
                 }
@@ -10360,24 +10700,19 @@ impl AppRuntimeCore {
                             )
                         }));
                     }
-                    if let Some(win) = self.windows.personalization.as_ref() {
-                        win.with_view_mut(|v| {
-                            v.snapshot.boot_logo_format = None;
-                            v.snapshot.boot_logo_path = None;
-                            v.snapshot.boot_logo_status = Some("Restart to apply".to_owned());
-                        });
-                        win.invalidate();
-                    }
+                    self.for_each_personalization_view(|v| {
+                        v.snapshot.boot_logo_format = None;
+                        v.snapshot.boot_logo_path = None;
+                        v.snapshot.boot_logo_status = Some("Restart to apply".to_owned());
+                    });
                 }
                 Err(err) => {
                     self.log
                         .logger()
                         .warn(&format!("Custom boot logo restore failed: {err}"));
-                    if let Some(win) = self.windows.personalization.as_ref() {
-                        win.with_view_mut(|v| {
-                            v.snapshot.boot_logo_status = Some(err);
-                        });
-                    }
+                    self.for_each_personalization_view(|v| {
+                        v.snapshot.boot_logo_status = Some(err.clone());
+                    });
                 }
             },
             ViewAction::GenerateDiagnosticsReport => {
@@ -10440,6 +10775,9 @@ impl AppRuntimeCore {
                 self.state.diagnostics_expansion.set_expanded(sec, next);
                 if let Some(win) = self.windows.diagnostics.as_ref() {
                     win.sync_height_to_content();
+                }
+                if let Some(dash) = self.windows.dashboard.as_ref() {
+                    dash.invalidate();
                 }
             }
         }
@@ -11199,13 +11537,13 @@ impl AppRuntimeCore {
                         fan.software_curve_anchors = anchors;
                     }
                 });
-                if saved_firmware && let Some(win) = self.windows.mode_settings.as_ref() {
+                if saved_firmware {
                     self.store.read(|cfg| {
-                        win.with_view_mut(|v| {
+                        self.for_each_tuning_workspace(|v| {
                             if v.selected_mode() == mode && v.fans.fan_method == method {
                                 v.fans.reload_firmware(&cfg.profiles.mode(key).fan);
                             }
-                        })
+                        });
                     });
                 }
                 if mode == self.state.active_mode {
@@ -11219,13 +11557,11 @@ impl AppRuntimeCore {
                     cfg.profiles.mode_mut(key).fan = Default::default();
                 });
                 if mode != self.state.active_mode {
-                    if let Some(win) = self.windows.mode_settings.as_ref() {
-                        win.with_view_mut(|v| {
-                            if v.selected_mode() == mode {
-                                v.fans.reset_to_factory_defaults();
-                            }
-                        });
-                    }
+                    self.for_each_tuning_workspace(|v| {
+                        if v.selected_mode() == mode {
+                            v.fans.reset_to_factory_defaults();
+                        }
+                    });
                     self.sync_open_window_snapshots(WindowSurfaceId::ModeSettings);
                     return;
                 }
@@ -11261,9 +11597,7 @@ impl AppRuntimeCore {
                         };
                         (BatteryWriteKind::ResetFanProfile, res)
                     }));
-                    if let Some(win) = self.windows.mode_settings.as_ref() {
-                        win.with_view_mut(|v| v.fans.reset_to_factory_defaults());
-                    }
+                    self.for_each_tuning_workspace(|v| v.fans.reset_to_factory_defaults());
                     self.sync_open_window_snapshots(WindowSurfaceId::ModeSettings);
                 } else {
                     self.send_command(
@@ -11271,9 +11605,7 @@ impl AppRuntimeCore {
                         Some("fan_mode"),
                     );
                     let _ = self.sync_telemetry_demand();
-                    if let Some(win) = self.windows.mode_settings.as_ref() {
-                        win.with_view_mut(|v| v.fans.reset_to_factory_defaults());
-                    }
+                    self.for_each_tuning_workspace(|v| v.fans.reset_to_factory_defaults());
                     self.sync_open_window_snapshots(WindowSurfaceId::ModeSettings);
                 }
             }
@@ -11315,12 +11647,27 @@ impl AppRuntimeCore {
                 let cpu_ceil = custom_cpu_ceiling_rpm.and_then(|v| u32::try_from(v).ok());
                 let gpu_ceil = custom_gpu_ceiling_rpm.and_then(|v| u32::try_from(v).ok());
                 let packed = pack_native_stages(&v4_stages, cpu_ceil, gpu_ceil);
-                let Some(win) = self.windows.mode_settings.as_ref() else {
-                    return;
-                };
-                if !win.with_view(|v| {
-                    v.selected_mode() == target_mode && v.fans.accepts_firmware_table(&packed)
-                }) {
+                let accepts = self
+                    .windows
+                    .mode_settings
+                    .as_ref()
+                    .map(|win| {
+                        win.with_view(|v| {
+                            v.selected_mode() == target_mode
+                                && v.fans.accepts_firmware_table(&packed)
+                        })
+                    })
+                    .or_else(|| {
+                        self.windows.dashboard.as_ref().map(|d| {
+                            d.with_view(|dv| {
+                                let t = dv.tuning.borrow();
+                                t.selected_mode() == target_mode
+                                    && t.fans.accepts_firmware_table(&packed)
+                            })
+                        })
+                    })
+                    .unwrap_or(false);
+                if !accepts {
                     self.log
                         .logger()
                         .warn("Rejected invalid or stale fan stage edits.");
@@ -11330,9 +11677,10 @@ impl AppRuntimeCore {
                     cfg.profiles.mode_mut(key).fan.native_stages = Some(packed);
                 });
                 self.store.read(|cfg| {
-                    win.with_view_mut(|v| v.fans.reload_firmware(&cfg.profiles.mode(key).fan));
+                    self.for_each_tuning_workspace(|v| {
+                        v.fans.reload_firmware(&cfg.profiles.mode(key).fan);
+                    });
                 });
-                win.invalidate();
                 let should_apply = self.store.read(|cfg| {
                     cfg.profiles.mode(key).fan.control_mode
                         == preysense_contracts::FanControlMode::Custom
@@ -11721,11 +12069,8 @@ impl AppRuntimeCore {
                 } else {
                     self.sync_game_watcher_lifecycle();
                     self.sync_open_window_snapshots(WindowSurfaceId::Games);
-                    if let Some(sel) = selected_id
-                        && let Some(win) = self.windows.games.as_ref()
-                    {
-                        win.with_view_mut(|v| v.select_game(Some(sel)));
-                        win.invalidate();
+                    if let Some(sel) = selected_id {
+                        self.for_each_games_view(|v| v.select_game(Some(sel.clone())));
                     }
                     if let Some(id) = added_id {
                         self.enqueue_artwork_fetch(id, false);
@@ -12076,11 +12421,8 @@ impl AppRuntimeCore {
                     self.sync_game_watcher_lifecycle();
                     self.sync_open_window_snapshots(WindowSurfaceId::Games);
                     self.sync_open_window_snapshots(WindowSurfaceId::QuickGaming);
-                    if let Some(last_id) = added_ids.last().cloned()
-                        && let Some(win) = self.windows.games.as_ref()
-                    {
-                        win.with_view_mut(|v| v.select_game(Some(last_id)));
-                        win.invalidate();
+                    if let Some(last_id) = added_ids.last().cloned() {
+                        self.for_each_games_view(|v| v.select_game(Some(last_id.clone())));
                     }
                     if let Some(win) = self.windows.game_discovery.as_mut() {
                         win.hide();
@@ -12459,11 +12801,8 @@ impl AppRuntimeCore {
                     return;
                 }
                 self.submit_lighting_device_from_config(LightingTargetDevice::LightBar);
-                if let Some(win) = &self.windows.keyboard {
-                    let cfg = self.store.shared_snapshot();
-                    win.with_view_mut(|view| view.sync_from_lighting_config(&cfg.lighting));
-                    win.invalidate();
-                }
+                let cfg = self.store.shared_snapshot();
+                self.for_each_keyboard_view(|view| view.sync_from_lighting_config(&cfg.lighting));
             }
             HwViewAction::SelectStaticPreset(preset) => {
                 let colors = crate::views_hw::keyboard::static_preset_colors(&preset)
@@ -12610,7 +12949,7 @@ impl AppRuntimeCore {
                             self.log
                                 .logger()
                                 .info(&format!("Imported lighting animation '{}'.", anim.name));
-                            if let Some(win) = self.windows.keyboard.as_ref()
+                            if (self.windows.keyboard.is_some() || self.windows.dashboard.is_some())
                                 && let Ok(Some(doc)) = doc_store.load()
                             {
                                 let mut saved_anims: Vec<
@@ -12654,8 +12993,8 @@ impl AppRuntimeCore {
                                     })
                                     .collect();
                                 lighting_restore::restore_animation_entries(&doc, &mut saved_anims);
-                                win.with_view_mut(|v| {
-                                    v.set_animation_documents(saved_anims);
+                                self.for_each_keyboard_view(|v| {
+                                    v.set_animation_documents(saved_anims.clone());
                                     if let Some(idx) = v
                                         .animation_documents
                                         .iter()
@@ -12664,7 +13003,6 @@ impl AppRuntimeCore {
                                         v.select_animation_document(idx);
                                     }
                                 });
-                                win.invalidate();
                             }
                         }
                         Err(err) => {

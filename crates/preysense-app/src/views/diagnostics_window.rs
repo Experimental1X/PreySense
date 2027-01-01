@@ -164,6 +164,7 @@ struct DiagnosticsLayout {
 #[derive(Debug)]
 pub struct DiagnosticsWindowView {
     pub snapshot: DiagnosticsSnapshot,
+    pub embedded_width_dip: Option<f32>,
     pub expansion: DiagnosticsExpansionState,
     prev_had_failures: bool,
     scroll: ScrollViewState,
@@ -200,6 +201,7 @@ impl DiagnosticsWindowView {
             .is_some_and(|r| !r.failures.is_empty());
         Self {
             snapshot,
+            embedded_width_dip: None,
             expansion: DiagnosticsExpansionState::new(has_failures),
             prev_had_failures: has_failures,
             scroll: ScrollViewState::default(),
@@ -585,12 +587,10 @@ impl DiagnosticsWindowView {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                let mut rows = vec![
-                    (
-                        ctx.tr(StringKey::Diag_Label_CurrentGpuMode).to_string(),
-                        g.current_gpu_mode.clone().unwrap_or_else(|| na.clone()),
-                    ),
-                ];
+                let mut rows = vec![(
+                    ctx.tr(StringKey::Diag_Label_CurrentGpuMode).to_string(),
+                    g.current_gpu_mode.clone().unwrap_or_else(|| na.clone()),
+                )];
                 if let Some(avail) = g
                     .available_modes
                     .as_deref()
@@ -614,11 +614,7 @@ impl DiagnosticsWindowView {
                         format!("{w} W"),
                     ));
                 }
-                if let Some(vbios) = g
-                    .vbios_version
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                {
+                if let Some(vbios) = g.vbios_version.as_deref().filter(|s| !s.trim().is_empty()) {
                     rows.push((
                         ctx.tr(StringKey::Diag_Label_Vbios).to_string(),
                         vbios.to_string(),
@@ -720,7 +716,8 @@ impl DiagnosticsWindowView {
                             .unwrap_or_else(|| na.clone()),
                     ),
                 ));
-                if f.verified_cpu_temperature_c.is_some() || f.verified_gpu_temperature_c.is_some() {
+                if f.verified_cpu_temperature_c.is_some() || f.verified_gpu_temperature_c.is_some()
+                {
                     rows.push((
                         ctx.tr(StringKey::Diag_Label_VerifiedTemps).to_string(),
                         format!(
@@ -744,16 +741,11 @@ impl DiagnosticsWindowView {
                         native.to_string(),
                     ));
                 }
-                if let Some(cb) = f
-                    .cool_boost_status
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| {
-                        !s.is_empty()
-                            && !s.eq_ignore_ascii_case("unsupported")
-                            && !s.eq_ignore_ascii_case("not supported")
-                    })
-                {
+                if let Some(cb) = f.cool_boost_status.as_deref().map(str::trim).filter(|s| {
+                    !s.is_empty()
+                        && !s.eq_ignore_ascii_case("unsupported")
+                        && !s.eq_ignore_ascii_case("not supported")
+                }) {
                     rows.push(("CoolBoost".to_string(), cb.to_string()));
                 }
                 SectionContent {
@@ -780,7 +772,8 @@ impl DiagnosticsWindowView {
                     .filter(|s| !s.trim().is_empty())
                 {
                     rows.push((
-                        ctx.tr(StringKey::Diag_Label_UsbCNegotiatedContract).to_string(),
+                        ctx.tr(StringKey::Diag_Label_UsbCNegotiatedContract)
+                            .to_string(),
                         usbc.to_string(),
                     ));
                 }
@@ -971,7 +964,13 @@ impl DiagnosticsWindowView {
         ctx: &ViewContext,
         max_work_height_dip: f32,
     ) -> (DipSize, DiagnosticsLayout) {
-        let win_w = ctx.spec.width_dip as f32;
+        let embedded = self.embedded_width_dip.is_some();
+        let win_w = self.embedded_width_dip.unwrap_or(ctx.spec.width_dip as f32);
+        let title_h = if embedded {
+            0.0
+        } else {
+            SpacingTokens::TITLE_BAR_HEIGHT
+        };
         let pad_x = 14.0_f32;
         let card_w = win_w - pad_x * 2.0;
         let cp = SpacingTokens::CARD_PADDING;
@@ -1056,20 +1055,19 @@ impl DiagnosticsWindowView {
         let content_height = logging_rel_y + logging_h;
 
         let footer_h = WindowFooterSurface::desired_height();
-        let total = SpacingTokens::TITLE_BAR_HEIGHT
-            + content_height
-            + footer_h
-            + SpacingTokens::WINDOW_FOOTER_MARGIN.vertical();
-        let win_size = ctx.clamp_content_size(win_w, total, max_work_height_dip);
+        let total =
+            title_h + content_height + footer_h + SpacingTokens::WINDOW_FOOTER_MARGIN.vertical();
+        let win_size = if embedded {
+            DipSize::new(win_w, max_work_height_dip)
+        } else {
+            ctx.clamp_content_size(win_w, total, max_work_height_dip)
+        };
         let footer_rect = footer_rect_for_window(win_size);
         let scroll_viewport = DipRect::new(
             0.0,
-            SpacingTokens::TITLE_BAR_HEIGHT,
+            title_h,
             win_w,
-            (footer_rect.y
-                - SpacingTokens::WINDOW_FOOTER_MARGIN.top
-                - SpacingTokens::TITLE_BAR_HEIGHT)
-                .max(0.0),
+            (footer_rect.y - SpacingTokens::WINDOW_FOOTER_MARGIN.top - title_h).max(0.0),
         );
 
         let sc = Self::scroll_state_for(self.scroll.scroll_y, scroll_viewport, content_height);
@@ -1437,10 +1435,14 @@ impl NativeView for DiagnosticsWindowView {
         frame.footer_rect = Some(l.footer_rect);
 
         let mut id = 10u64;
-        frame
-            .controls
-            .push(title_bar_close_record(id, frame.title_bar_rect, ctx));
-        id += 1;
+        if self.embedded_width_dip.is_none() {
+            frame
+                .controls
+                .push(title_bar_close_record(id, frame.title_bar_rect, ctx));
+            id += 1;
+        } else {
+            frame.title_bar_rect = DipRect::ZERO;
+        }
 
         for exp in &l.expanders {
             frame.controls.push(
@@ -1505,14 +1507,16 @@ impl NativeView for DiagnosticsWindowView {
         let (_, l) =
             self.compute_layout(ctx, frame.window_size.height.min(ctx.max_work_height_dip));
         let cp = SpacingTokens::CARD_PADDING;
-        draw_title_bar(
-            canvas,
-            frame.title_bar_rect,
-            ctx.tr(StringKey::Hardware_Diagnostics),
-            "",
-            self.state_for("BtnClose", true),
-            ctx,
-        )?;
+        if self.embedded_width_dip.is_none() {
+            draw_title_bar(
+                canvas,
+                frame.title_bar_rect,
+                ctx.tr(StringKey::Hardware_Diagnostics),
+                "",
+                self.state_for("BtnClose", true),
+                ctx,
+            )?;
+        }
 
         canvas.push_clip(l.scroll_viewport);
 
@@ -1821,7 +1825,12 @@ impl NativeView for DiagnosticsWindowView {
         self.scrollbar_hovered = next_sb_hover;
         let next_sb = self.dragging_scrollbar || self.scrollbar_hovered;
         if prev_sb != next_sb {
-            ScrollViewState::sync_scrollbar_expand(&mut self.motion, 0x4301, next_sb, Instant::now());
+            ScrollViewState::sync_scrollbar_expand(
+                &mut self.motion,
+                0x4301,
+                next_sb,
+                Instant::now(),
+            );
         }
         if changed {
             let sw = RectangularSwitch {
@@ -1855,7 +1864,12 @@ impl NativeView for DiagnosticsWindowView {
                 self.scroll = sc;
                 self.dragging_scrollbar = true;
                 self.scrollbar_hovered = true;
-                ScrollViewState::sync_scrollbar_expand(&mut self.motion, 0x4301, true, Instant::now());
+                ScrollViewState::sync_scrollbar_expand(
+                    &mut self.motion,
+                    0x4301,
+                    true,
+                    Instant::now(),
+                );
                 self.pressed_id = None;
                 if pt.y >= thumb.y && pt.y <= thumb.bottom() {
                     self.scrollbar_drag_offset_y = pt.y - thumb.y;
@@ -2769,10 +2783,9 @@ mod tests {
                 .all(|(k, _, _)| k != ctx.tr(StringKey::Diag_ModeAndPower))
         );
         assert!(
-            sys_exp
-                .body_rows
-                .iter()
-                .any(|(k, v, _)| k == ctx.tr(StringKey::Diag_ActivePerformanceMode) && !v.is_empty())
+            sys_exp.body_rows.iter().any(|(k, v, _)| k
+                == ctx.tr(StringKey::Diag_ActivePerformanceMode)
+                && !v.is_empty())
         );
 
         // Empty optional sections (FactoryModeLimits, InitializationFailures) are hidden.
@@ -3029,12 +3042,11 @@ mod tests {
             format_power_source_display("Barrel adapter"),
             "Barrel Adapter"
         );
+        assert_eq!(format_intel_epo_display("Config header valid"), "Available");
         assert_eq!(
-            format_intel_epo_display("Config header valid"),
-            "Available"
-        );
-        assert_eq!(
-            format_interfaces_display("MSR / MMIO (PreySenseDriver), Windows Power Plan (Boost Policy)"),
+            format_interfaces_display(
+                "MSR / MMIO (PreySenseDriver), Windows Power Plan (Boost Policy)"
+            ),
             "MSR / MMIO · Windows Power Plan"
         );
         assert_eq!(

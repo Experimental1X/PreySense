@@ -1,22 +1,25 @@
-//! `Dashboard.Window` native Direct2D view — PredatorSense V5.0+ desktop workspace:
-//! - Wide obsidian/carbon shell (`1080×680` DIP default, clamped cleanly to monitor work area on HiDPI).
+//! `Dashboard.Window` native Direct2D view — PredatorSense 5.0+ unified single-window desktop app:
+//! - Obsidian/carbon shell (`1120×700` DIP default, clamped cleanly to monitor work area on HiDPI).
 //! - Custom top bar: Predator emblem + `PREDATORSENSE` wordmark, live AC/Battery badge, minimize-to-tray, and close.
 //! - Left vertical navigation rail: `Home`, `Scenario`, `Pulsar Lighting`, `Monitoring`, `Games`, `Settings`.
-//! - Home workspace: Scenario / Operating Mode strip, live CPU & GPU Direct2D radial arc gauges,
-//!   Quick Fan Control card (`Auto / Max / Custom` + live CPU & GPU 0–100% sliders),
-//!   System Controls row (GPU Mode tiles + Display refresh selector), and Battery status bar.
+//! - All 6 tabs render **in-place** inside the single main window viewport with mode-reactive accents
+//!   and angular chamfered V5 panels (zero floating v4 popups when navigating rail tabs).
 
 use core::f32::consts::PI;
-use std::time::Instant;
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use preysense_contracts::{
     FanControlMode, GpuModeTile, PowerMode, PowerSourceKind, TemperatureUnit,
 };
 use preysense_core::display::{DisplayTarget, DisplayWriteBlock};
 use preysense_i18n::{EM_DASH, StringKey};
+use preysense_platform::windows::Foundation::Numerics::Matrix3x2;
 use preysense_ui::controls::{
-    BatteryMeterState, Button, CompactModeTile, DropdownPopup, DropdownPopupState,
-    InteractionState, OdometerState, ScrollViewState, SettingSliderRow, ThemedIcon,
+    BatteryMeterState, Button, ButtonVariant, CompactModeTile, DropdownPopup, DropdownPopupState,
+    InteractionState, OdometerState, RectangularSwitch, ScrollViewState, SettingSliderRow,
+    SettingSwitchRow, ThemedIcon,
 };
 use preysense_ui::dpi::{DipPoint, DipRect, DipSize};
 use preysense_ui::motion::{
@@ -27,18 +30,23 @@ use preysense_ui::renderer::{
     Canvas, RenderError, TextAlign, TextFormatKey, TextWeight, VerticalAlign,
 };
 use preysense_ui::theme::{Rgba, SpacingTokens, ThemeTokens, TypographyTokens};
-use preysense_ui::window::MouseButton;
+use preysense_ui::window::{CursorKind, MouseButton};
 
 use crate::automation_ids::dashboard as ids;
-use crate::dashboard_view_state::{DASHBOARD_GPU_TILE_ORDER, DASHBOARD_NAV_GRID};
+use crate::dashboard_view_state::DASHBOARD_GPU_TILE_ORDER;
 use crate::formatting::{format_rpm, format_signed_watts, format_temperature};
 use crate::services::display_platform::{ActiveDisplaySummary, manual_write_block};
+use crate::views::{DiagnosticsWindowView, HotkeysView, PersonalizationView, SettingsWindowView};
+use crate::views_hw::{
+    GamesLibraryView, HwViewContext, HwViewSurface, KeyboardLightingView, MetricsView,
+    TuningWorkspace,
+};
 use crate::window_specs::WindowSurfaceId;
 
 use super::common::{
-    ControlRecord, NativeView, ViewAction, ViewContext, ViewFrame, draw_scrollbar_if_needed,
-    draw_wrapped_text, gpu_tile_icon, gpu_tile_label_key, power_mode_icon, power_mode_label_key,
-    push_popup_item_controls,
+    ControlRecord, NativeView, ViewAction, ViewContext, ViewFrame, cursor_for_control,
+    draw_scrollbar_if_needed, draw_wrapped_text, gpu_tile_icon, gpu_tile_label_key,
+    power_mode_icon, power_mode_label_key, push_popup_item_controls,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,23 +63,37 @@ pub enum DashboardRailTab {
     #[default]
     Home,
     Scenario,
+    Lighting,
+    Monitoring,
+    Games,
+    Settings,
 }
 
-// PredatorSense V5.0+ obsidian/carbon + cyan palette.
-const V5_BASE_BG: Rgba = Rgba::from_rgb(0x0B, 0x0E, 0x14);
-const V5_TOPBAR_BG: Rgba = Rgba::from_rgb(0x0D, 0x11, 0x19);
-const V5_RAIL_BG: Rgba = Rgba::from_rgb(0x0E, 0x13, 0x1C);
-const V5_CARD_BG: Rgba = Rgba::from_rgb(0x13, 0x19, 0x26);
-const V5_CARD_ELEVATED: Rgba = Rgba::from_rgb(0x18, 0x20, 0x30);
-const V5_BORDER: Rgba = Rgba::from_rgb(0x1D, 0x26, 0x38);
-const V5_TILE_BG: Rgba = Rgba::from_rgb(0x17, 0x1F, 0x2E);
-const V5_TILE_HOVER: Rgba = Rgba::from_rgb(0x20, 0x2B, 0x3F);
-const V5_TILE_PRESSED: Rgba = Rgba::from_rgb(0x0F, 0x15, 0x21);
-const V5_TILE_DISABLED: Rgba = Rgba::from_rgb(0x10, 0x14, 0x1D);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsSubTab {
+    #[default]
+    General,
+    Personalization,
+    Hotkeys,
+    Diagnostics,
+}
+
+// PredatorSense 5.0+ obsidian/carbon + mode-reactive palette.
+const V5_BASE_BG: Rgba = Rgba::from_rgb(0x07, 0x09, 0x0E);
+const V5_TOPBAR_BG: Rgba = Rgba::from_rgb(0x0A, 0x0D, 0x15);
+const V5_RAIL_BG: Rgba = Rgba::from_rgb(0x0B, 0x0F, 0x18);
+const V5_CARD_BG: Rgba = Rgba::from_rgb(0x10, 0x15, 0x21);
+const V5_CARD_ELEVATED: Rgba = Rgba::from_rgb(0x15, 0x1C, 0x2B);
+const V5_BORDER: Rgba = Rgba::from_rgb(0x1F, 0x2A, 0x3E);
+const V5_TILE_BG: Rgba = Rgba::from_rgb(0x15, 0x1C, 0x2A);
+const V5_TILE_HOVER: Rgba = Rgba::from_rgb(0x1E, 0x27, 0x3B);
+const V5_TILE_PRESSED: Rgba = Rgba::from_rgb(0x0D, 0x12, 0x1C);
+const V5_TILE_DISABLED: Rgba = Rgba::from_rgb(0x0D, 0x11, 0x19);
 const V5_CYAN: Rgba = Rgba::from_rgb(0x00, 0xD4, 0xFF);
-const V5_TURBO_RED: Rgba = Rgba::from_rgb(0xFF, 0x33, 0x4B);
+const V5_TURBO_RED: Rgba = Rgba::from_rgb(0xFF, 0x2A, 0x4B);
+const V5_PERF_PURPLE: Rgba = Rgba::from_rgb(0xA8, 0x55, 0xF7);
 const V5_PERF_AMBER: Rgba = Rgba::from_rgb(0xFF, 0x9F, 0x1C);
-const V5_ECO_GREEN: Rgba = Rgba::from_rgb(0x10, 0xD9, 0x8A);
+const V5_ECO_GREEN: Rgba = Rgba::from_rgb(0x22, 0xC5, 0x5E);
 const V5_QUIET_BLUE: Rgba = Rgba::from_rgb(0x38, 0xBD, 0xF8);
 const V5_TEXT_PRIMARY: Rgba = Rgba::from_rgb(0xF1, 0xF5, 0xF9);
 const V5_TEXT_SECONDARY: Rgba = Rgba::from_rgb(0x94, 0xA3, 0xB8);
@@ -87,6 +109,14 @@ const FAN_MODE_MAX_ID: &str = "Dashboard.Fan.Max";
 const FAN_MODE_CUSTOM_ID: &str = "Dashboard.Fan.Custom";
 const FAN_CPU_SLIDER_ID: &str = "Dashboard.Fan.CpuBoost";
 const FAN_GPU_SLIDER_ID: &str = "Dashboard.Fan.GpuBoost";
+const MONITOR_TAB_TELEMETRY_ID: &str = "Monitor.TabTelemetry";
+const MONITOR_TAB_OVERLAY_ID: &str = "Monitor.TabOverlay";
+const MONITOR_OVERLAY_TOGGLE_ID: &str = "Monitor.OverlayToggle";
+const SETTINGS_SUBTAB_GENERAL: &str = "Settings.SubTab.General";
+const SETTINGS_SUBTAB_PERSONALIZATION: &str = "Settings.SubTab.Personalization";
+const SETTINGS_SUBTAB_HOTKEYS: &str = "Settings.SubTab.Hotkeys";
+const SETTINGS_SUBTAB_DIAGNOSTICS: &str = "Settings.SubTab.Diagnostics";
+const MONITORING_HISTORY_CAP: usize = 60;
 const BATTERY_DETAILS_PILL_BG_KEY: &str = "Dashboard.BatteryDetailsPill";
 const TRACK_MODE_INDICATOR: u64 = 0x1001;
 const TRACK_GPU_INDICATOR: u64 = 0x1002;
@@ -103,7 +133,7 @@ fn format_pill_temperature(celsius: Option<f64>, unit: TemperatureUnit) -> Strin
 fn mode_accent(mode: PowerMode) -> Rgba {
     match mode {
         PowerMode::Turbo => V5_TURBO_RED,
-        PowerMode::Performance => V5_PERF_AMBER,
+        PowerMode::Performance => V5_PERF_PURPLE,
         PowerMode::Eco => V5_ECO_GREEN,
         PowerMode::Quiet => V5_QUIET_BLUE,
         PowerMode::Balanced => V5_CYAN,
@@ -192,6 +222,9 @@ pub struct DashboardSnapshot {
     pub cpu_boost_percent: u8,
     pub gpu_boost_percent: u8,
     pub fan_controls_enabled: bool,
+    pub ram_used_gb: Option<f64>,
+    pub ram_total_gb: Option<f64>,
+    pub ram_percent: Option<u8>,
 }
 
 impl Default for DashboardSnapshot {
@@ -230,6 +263,9 @@ impl Default for DashboardSnapshot {
             cpu_boost_percent: 50,
             gpu_boost_percent: 50,
             fan_controls_enabled: true,
+            ram_used_gb: None,
+            ram_total_gb: None,
+            ram_percent: None,
         }
     }
 }
@@ -325,7 +361,18 @@ struct RailEntry {
     id: &'static str,
     icon: &'static str,
     rect: DipRect,
-    tab: Option<DashboardRailTab>,
+    tab: DashboardRailTab,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TelemetrySamplePoint {
+    pub cpu_temp_c: Option<f32>,
+    pub cpu_power_w: Option<f32>,
+    pub cpu_rpm: Option<u32>,
+    pub gpu_temp_c: Option<f32>,
+    pub gpu_power_w: Option<f32>,
+    pub gpu_rpm: Option<u32>,
+    pub ram_percent: Option<f32>,
 }
 
 #[derive(Debug)]
@@ -340,8 +387,8 @@ struct DashboardLayout {
     scroll_viewport: DipRect,
     content_height: f32,
 
-    // Scenario / Operating Mode card (shared by Home and Scenario tabs)
-    perf_card: DipRect,
+    // Scenario / Operating Mode card (Home and Scenario tabs)
+    perf_card: Option<DipRect>,
     perf_header: DipRect,
     mode_rects: Vec<(PowerMode, DipRect)>,
 
@@ -351,8 +398,8 @@ struct DashboardLayout {
     cpu_gauge_rect: DipRect,
     gpu_gauge_rect: DipRect,
 
-    // Quick Fan Control card (Home and Scenario tabs)
-    fan_card: DipRect,
+    // Quick Fan Control card (Home tab)
+    fan_card: Option<DipRect>,
     fan_header: DipRect,
     tuning_btn_rect: Option<DipRect>,
     fan_mode_rects: [(FanControlMode, &'static str, DipRect); 3],
@@ -360,10 +407,6 @@ struct DashboardLayout {
     cpu_slider_track: DipRect,
     gpu_slider_header: DipRect,
     gpu_slider_track: DipRect,
-
-    // Scenario Advanced Tuning card (Scenario tab)
-    scenario_tuning_card: Option<DipRect>,
-    scenario_tuning_btn: Option<DipRect>,
 
     // GPU Mode + Display row (Home tab)
     gpu_card: Option<DipRect>,
@@ -377,6 +420,23 @@ struct DashboardLayout {
 
     // Battery bar (Home tab)
     battery_rect: Option<DipRect>,
+
+    // Monitoring tab
+    monitor_header: Option<DipRect>,
+    monitor_tab_telemetry: Option<DipRect>,
+    monitor_tab_overlay: Option<DipRect>,
+    monitor_overlay_switch: Option<DipRect>,
+    monitor_cpu_card: Option<DipRect>,
+    monitor_gpu_card: Option<DipRect>,
+    monitor_ram_card: Option<DipRect>,
+    monitor_batt_card: Option<DipRect>,
+
+    // Settings sub-tab bar
+    settings_sub_bar: Option<DipRect>,
+    settings_sub_tabs: Option<[(SettingsSubTab, &'static str, DipRect); 4]>,
+
+    // Embedded full-pane viewport for Scenario / Lighting / Monitoring Overlay / Games / Settings
+    embedded_pane: Option<DipRect>,
 }
 
 fn hash_control_id(id: &str) -> u64 {
@@ -439,6 +499,19 @@ fn dropdown_popup(
 pub struct DashboardView {
     pub snapshot: DashboardSnapshot,
     active_tab: DashboardRailTab,
+    settings_sub_tab: SettingsSubTab,
+    monitoring_overlay_studio: bool,
+    monitoring_history: VecDeque<TelemetrySamplePoint>,
+    last_history_sample: Option<Instant>,
+    pub tuning: RefCell<TuningWorkspace>,
+    pub keyboard: RefCell<KeyboardLightingView>,
+    pub games: RefCell<GamesLibraryView>,
+    pub metrics: RefCell<MetricsView>,
+    pub settings_view: RefCell<SettingsWindowView>,
+    pub personalization_view: RefCell<PersonalizationView>,
+    pub hotkeys_view: RefCell<HotkeysView>,
+    pub diagnostics_view: RefCell<DiagnosticsWindowView>,
+    embedded_pointer_captured: bool,
     cpu_boost_slider: SettingSliderRow,
     gpu_boost_slider: SettingSliderRow,
     dragging_slider: Option<bool>,
@@ -489,9 +562,31 @@ impl DashboardView {
         gpu_boost_slider.step_increment = 5.0;
         gpu_boost_slider.automation_id = FAN_GPU_SLIDER_ID.to_string();
 
-        Self {
+        let mut tuning = TuningWorkspace::new();
+        tuning.embedded = true;
+        let mut keyboard = KeyboardLightingView::new();
+        keyboard.embedded = true;
+        let mut games = GamesLibraryView::new();
+        games.embedded = true;
+        let mut metrics = MetricsView::new();
+        metrics.embedded = true;
+
+        let mut view = Self {
             snapshot,
             active_tab: DashboardRailTab::Home,
+            settings_sub_tab: SettingsSubTab::General,
+            monitoring_overlay_studio: false,
+            monitoring_history: VecDeque::with_capacity(MONITORING_HISTORY_CAP),
+            last_history_sample: None,
+            tuning: RefCell::new(tuning),
+            keyboard: RefCell::new(keyboard),
+            games: RefCell::new(games),
+            metrics: RefCell::new(metrics),
+            settings_view: RefCell::new(SettingsWindowView::default()),
+            personalization_view: RefCell::new(PersonalizationView::default()),
+            hotkeys_view: RefCell::new(HotkeysView::default()),
+            diagnostics_view: RefCell::new(DiagnosticsWindowView::default()),
+            embedded_pointer_captured: false,
             cpu_boost_slider,
             gpu_boost_slider,
             dragging_slider: None,
@@ -512,7 +607,9 @@ impl DashboardView {
             odometer: OdometerState::new(client_area_animations_enabled()),
             battery_meter: BatteryMeterState::new(0x1090),
             last_locale: preysense_i18n::Locale::EnUs,
-        }
+        };
+        view.record_monitoring_sample(Instant::now(), true);
+        view
     }
 
     pub fn set_locale(&mut self, locale: preysense_i18n::Locale) {
@@ -528,12 +625,118 @@ impl DashboardView {
             self.scroll.scroll_y = 0.0;
             self.refresh_dropdown_open = false;
             self.display_dropdown_open = false;
+            self.embedded_pointer_captured = false;
             self.popup = DropdownPopupState::default();
+            self.keyboard
+                .borrow_mut()
+                .set_preview_active(tab == DashboardRailTab::Lighting);
+            self.games
+                .borrow_mut()
+                .set_visible(tab == DashboardRailTab::Games);
         }
     }
 
     pub fn active_tab(&self) -> DashboardRailTab {
         self.active_tab
+    }
+
+    pub fn set_settings_sub_tab(&mut self, sub_tab: SettingsSubTab) {
+        self.settings_sub_tab = sub_tab;
+        self.embedded_pointer_captured = false;
+    }
+
+    pub fn settings_sub_tab(&self) -> SettingsSubTab {
+        self.settings_sub_tab
+    }
+
+    pub fn monitoring_history_len(&self) -> usize {
+        self.monitoring_history.len()
+    }
+
+    fn record_monitoring_sample(&mut self, now: Instant, force: bool) {
+        let has_any = self.snapshot.cpu_temp_c.is_some()
+            || self.snapshot.cpu_power_watts.is_some()
+            || self.snapshot.gpu_temp_c.is_some()
+            || self.snapshot.gpu_power_watts.is_some()
+            || self.snapshot.ram_percent.is_some();
+        if !has_any {
+            return;
+        }
+        if !force
+            && let Some(prev) = self.last_history_sample
+            && now.duration_since(prev) < Duration::from_millis(500)
+        {
+            return;
+        }
+        self.last_history_sample = Some(now);
+        if self.monitoring_history.len() >= MONITORING_HISTORY_CAP {
+            self.monitoring_history.pop_front();
+        }
+        self.monitoring_history.push_back(TelemetrySamplePoint {
+            cpu_temp_c: self
+                .snapshot
+                .cpu_temp_c
+                .filter(|v| v.is_finite())
+                .map(|v| v as f32),
+            cpu_power_w: self
+                .snapshot
+                .cpu_power_watts
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| v as f32),
+            cpu_rpm: self.snapshot.cpu_rpm,
+            gpu_temp_c: self
+                .snapshot
+                .gpu_temp_c
+                .filter(|v| v.is_finite())
+                .map(|v| v as f32),
+            gpu_power_w: self
+                .snapshot
+                .gpu_power_watts
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| v as f32),
+            gpu_rpm: self.snapshot.gpu_rpm,
+            ram_percent: self.snapshot.ram_percent.map(f32::from),
+        });
+    }
+
+    fn embedded_hw_ctx(&self, ctx: &ViewContext) -> HwViewContext {
+        HwViewContext {
+            locale: ctx.locale,
+            theme: v5_control_theme(&ctx.theme, mode_accent(self.snapshot.active_mode)),
+            temperature_unit: self.snapshot.temperature_unit,
+            dpi: ctx.dpi,
+            ..HwViewContext::default()
+        }
+    }
+
+    fn embedded_settings_ctx(
+        &self,
+        ctx: &ViewContext,
+        surface: WindowSurfaceId,
+        pane: DipRect,
+    ) -> ViewContext {
+        let mut sub = ctx.for_surface(surface);
+        sub.theme = v5_control_theme(&ctx.theme, mode_accent(self.snapshot.active_mode));
+        sub.max_work_width_dip = pane.width;
+        sub.max_work_height_dip = pane.height;
+        sub
+    }
+
+    fn settings_surface_for_sub_tab(sub: SettingsSubTab) -> WindowSurfaceId {
+        match sub {
+            SettingsSubTab::General => WindowSurfaceId::Settings,
+            SettingsSubTab::Personalization => WindowSurfaceId::Personalization,
+            SettingsSubTab::Hotkeys => WindowSurfaceId::Hotkeys,
+            SettingsSubTab::Diagnostics => WindowSurfaceId::Diagnostics,
+        }
+    }
+
+    fn drain_active_hw_actions(&self) -> Vec<ViewAction> {
+        let mut raw = self.tuning.borrow_mut().drain_actions();
+        raw.extend(self.keyboard.borrow_mut().drain_actions());
+        raw.extend(self.games.borrow_mut().drain_actions());
+        raw.extend(self.metrics.borrow_mut().drain_actions());
+        raw.into_iter().map(ViewAction::Hw).collect()
     }
 
     fn sync_odometer(&mut self, now: Instant) {
@@ -623,6 +826,7 @@ impl DashboardView {
                 .set_value_from_code(f64::from(self.snapshot.gpu_boost_percent));
         }
         let now = Instant::now();
+        self.record_monitoring_sample(now, false);
         self.sync_odometer(now);
         if let Some((_, target_x)) = self
             .cached_mode_ul_xs
@@ -870,15 +1074,63 @@ impl DashboardView {
         )
     }
 
+    fn rail_defs() -> [(&'static str, &'static str, DashboardRailTab); 6] {
+        [
+            (RAIL_ITEM_HOME, "Lucide.LayoutGrid", DashboardRailTab::Home),
+            (
+                RAIL_ITEM_SCENARIO,
+                "Lucide.Gauge",
+                DashboardRailTab::Scenario,
+            ),
+            (
+                ids::NAV_LIGHTING,
+                "Lucide.Palette",
+                DashboardRailTab::Lighting,
+            ),
+            (
+                ids::NAV_OVERLAY,
+                "Lucide.Activity",
+                DashboardRailTab::Monitoring,
+            ),
+            (ids::NAV_GAMES, "Lucide.Gamepad2", DashboardRailTab::Games),
+            (
+                ids::NAV_SETTINGS,
+                "Lucide.Settings",
+                DashboardRailTab::Settings,
+            ),
+        ]
+    }
+
+    fn settings_sub_tab_defs() -> [(SettingsSubTab, &'static str); 4] {
+        [
+            (SettingsSubTab::General, SETTINGS_SUBTAB_GENERAL),
+            (
+                SettingsSubTab::Personalization,
+                SETTINGS_SUBTAB_PERSONALIZATION,
+            ),
+            (SettingsSubTab::Hotkeys, SETTINGS_SUBTAB_HOTKEYS),
+            (SettingsSubTab::Diagnostics, SETTINGS_SUBTAB_DIAGNOSTICS),
+        ]
+    }
+
+    fn settings_sub_tab_label(sub: SettingsSubTab, ctx: &ViewContext) -> String {
+        match sub {
+            SettingsSubTab::General => ctx.tr(StringKey::General).to_string(),
+            SettingsSubTab::Personalization => ctx.tr(StringKey::Personalization).to_string(),
+            SettingsSubTab::Hotkeys => ctx.tr(StringKey::Hotkeys).to_string(),
+            SettingsSubTab::Diagnostics => ctx.tr(StringKey::Hardware_Diagnostics).to_string(),
+        }
+    }
+
     fn compute_layout(
         &self,
         ctx: &ViewContext,
         max_work_height_dip: f32,
     ) -> (DipSize, DashboardLayout) {
         let base_w = ctx.spec.width_dip as f32;
-        let min_w = (ctx.spec.min_width_dip.unwrap_or(880) as f32).min(ctx.max_work_width_dip);
+        let min_w = (ctx.spec.min_width_dip.unwrap_or(920) as f32).min(ctx.max_work_width_dip);
         let win_w = base_w.min(ctx.max_work_width_dip).max(min_w);
-        let desired_h = ctx.spec.height_dip.unwrap_or(680) as f32;
+        let desired_h = ctx.spec.height_dip.unwrap_or(700) as f32;
         let win_h = desired_h
             .min(max_work_height_dip)
             .max(TOPBAR_HEIGHT + 160.0);
@@ -896,29 +1148,13 @@ impl DashboardView {
         let rail_item_h = 40.0;
         let rail_gap = 6.0;
         let rail_y0 = TOPBAR_HEIGHT + 14.0;
-        let rail_defs: [(&'static str, &'static str, Option<DashboardRailTab>); 6] = [
-            (
-                RAIL_ITEM_HOME,
-                "Lucide.LayoutGrid",
-                Some(DashboardRailTab::Home),
-            ),
-            (
-                RAIL_ITEM_SCENARIO,
-                "Lucide.Gauge",
-                Some(DashboardRailTab::Scenario),
-            ),
-            (ids::NAV_LIGHTING, "Lucide.Palette", None),
-            (ids::NAV_OVERLAY, "Lucide.Activity", None),
-            (ids::NAV_GAMES, "Lucide.Gamepad2", None),
-            (ids::NAV_SETTINGS, "Lucide.Settings", None),
-        ];
         let mut rail_items = [RailEntry {
             id: RAIL_ITEM_HOME,
             icon: "Lucide.LayoutGrid",
             rect: DipRect::ZERO,
-            tab: Some(DashboardRailTab::Home),
+            tab: DashboardRailTab::Home,
         }; 6];
-        for (i, (id, icon, tab)) in rail_defs.into_iter().enumerate() {
+        for (i, (id, icon, tab)) in Self::rail_defs().into_iter().enumerate() {
             rail_items[i] = RailEntry {
                 id,
                 icon,
@@ -949,150 +1185,232 @@ impl DashboardView {
         let body_x = rail_w + pad_x;
         let body_w = (scroll_viewport.width - pad_x - gutter_r - 6.0).max(200.0);
         let gap = 12.0;
-        let offset_y = TOPBAR_HEIGHT - self.scroll.scroll_y;
 
+        let make_empty_layout = || DashboardLayout {
+            topbar_rect,
+            power_badge_rect,
+            minimize_rect,
+            close_rect,
+            rail_rect,
+            rail_items,
+            rail_status_rect,
+            scroll_viewport,
+            content_height: scroll_viewport.height,
+            perf_card: None,
+            perf_header: DipRect::ZERO,
+            mode_rects: Vec::new(),
+            telemetry_card: None,
+            telemetry_header: DipRect::ZERO,
+            cpu_gauge_rect: DipRect::ZERO,
+            gpu_gauge_rect: DipRect::ZERO,
+            fan_card: None,
+            fan_header: DipRect::ZERO,
+            tuning_btn_rect: None,
+            fan_mode_rects: [
+                (FanControlMode::Auto, FAN_MODE_AUTO_ID, DipRect::ZERO),
+                (FanControlMode::Max, FAN_MODE_MAX_ID, DipRect::ZERO),
+                (FanControlMode::Custom, FAN_MODE_CUSTOM_ID, DipRect::ZERO),
+            ],
+            cpu_slider_header: DipRect::ZERO,
+            cpu_slider_track: DipRect::ZERO,
+            gpu_slider_header: DipRect::ZERO,
+            gpu_slider_track: DipRect::ZERO,
+            gpu_card: None,
+            gpu_header: DipRect::ZERO,
+            gpu_rects: Vec::new(),
+            display_card: None,
+            display_header: DipRect::ZERO,
+            display_selector_rect: None,
+            auto_refresh_rect: None,
+            refresh_combo_rect: DipRect::ZERO,
+            battery_rect: None,
+            monitor_header: None,
+            monitor_tab_telemetry: None,
+            monitor_tab_overlay: None,
+            monitor_overlay_switch: None,
+            monitor_cpu_card: None,
+            monitor_gpu_card: None,
+            monitor_ram_card: None,
+            monitor_batt_card: None,
+            settings_sub_bar: None,
+            settings_sub_tabs: None,
+            embedded_pane: None,
+        };
+
+        match self.active_tab {
+            DashboardRailTab::Lighting => {
+                let mut l = make_empty_layout();
+                l.embedded_pane = Some(DipRect::new(
+                    scroll_viewport.x + 8.0,
+                    scroll_viewport.y + 6.0,
+                    (scroll_viewport.width - 16.0).max(200.0),
+                    (scroll_viewport.height - 12.0).max(200.0),
+                ));
+                return (win_size, l);
+            }
+            DashboardRailTab::Games => {
+                let mut l = make_empty_layout();
+                l.embedded_pane = Some(DipRect::new(
+                    scroll_viewport.x + 8.0,
+                    scroll_viewport.y + 6.0,
+                    (scroll_viewport.width - 16.0).max(200.0),
+                    (scroll_viewport.height - 12.0).max(200.0),
+                ));
+                return (win_size, l);
+            }
+            DashboardRailTab::Settings => {
+                let mut l = make_empty_layout();
+                let bar = DipRect::new(body_x, scroll_viewport.y + 10.0, body_w, 36.0);
+                let s_gap = 8.0;
+                let s_w = ((bar.width - s_gap * 3.0) / 4.0).max(80.0);
+                let defs = Self::settings_sub_tab_defs();
+                let tabs = [
+                    (
+                        defs[0].0,
+                        defs[0].1,
+                        DipRect::new(bar.x, bar.y, s_w, bar.height),
+                    ),
+                    (
+                        defs[1].0,
+                        defs[1].1,
+                        DipRect::new(bar.x + (s_w + s_gap), bar.y, s_w, bar.height),
+                    ),
+                    (
+                        defs[2].0,
+                        defs[2].1,
+                        DipRect::new(bar.x + 2.0 * (s_w + s_gap), bar.y, s_w, bar.height),
+                    ),
+                    (
+                        defs[3].0,
+                        defs[3].1,
+                        DipRect::new(bar.x + 3.0 * (s_w + s_gap), bar.y, s_w, bar.height),
+                    ),
+                ];
+                let pane_top = bar.bottom() + 8.0;
+                l.settings_sub_bar = Some(bar);
+                l.settings_sub_tabs = Some(tabs);
+                l.embedded_pane = Some(DipRect::new(
+                    scroll_viewport.x + 4.0,
+                    pane_top,
+                    (scroll_viewport.width - 8.0).max(200.0),
+                    (scroll_viewport.bottom() - pane_top - 4.0).max(200.0),
+                ));
+                return (win_size, l);
+            }
+            DashboardRailTab::Monitoring => {
+                let mut l = make_empty_layout();
+                let hdr = DipRect::new(body_x, scroll_viewport.y + 10.0, body_w, 42.0);
+                let tab_w = 136.0;
+                let tab_tel = DipRect::new(hdr.x + 8.0, hdr.y + 5.0, tab_w, 32.0);
+                let tab_ov = DipRect::new(tab_tel.right() + 8.0, hdr.y + 5.0, tab_w, 32.0);
+                let ov_switch = DipRect::new(
+                    (hdr.right() - 250.0).max(tab_ov.right() + 12.0),
+                    hdr.y + 7.0,
+                    242.0,
+                    28.0,
+                );
+                l.monitor_header = Some(hdr);
+                l.monitor_tab_telemetry = Some(tab_tel);
+                l.monitor_tab_overlay = Some(tab_ov);
+                l.monitor_overlay_switch = Some(ov_switch);
+                if self.monitoring_overlay_studio {
+                    let pane_top = hdr.bottom() + 8.0;
+                    l.embedded_pane = Some(DipRect::new(
+                        scroll_viewport.x + 8.0,
+                        pane_top,
+                        (scroll_viewport.width - 16.0).max(200.0),
+                        (scroll_viewport.bottom() - pane_top - 4.0).max(200.0),
+                    ));
+                    return (win_size, l);
+                }
+                let max_scroll_y = (566.0 - scroll_viewport.height).max(0.0);
+                let offset_y = scroll_viewport.y - self.scroll.scroll_y.clamp(0.0, max_scroll_y);
+                let hdr_scrolled = DipRect::new(body_x, offset_y + 10.0, body_w, 42.0);
+                let tab_tel_s =
+                    DipRect::new(hdr_scrolled.x + 8.0, hdr_scrolled.y + 5.0, tab_w, 32.0);
+                let tab_ov_s =
+                    DipRect::new(tab_tel_s.right() + 8.0, hdr_scrolled.y + 5.0, tab_w, 32.0);
+                let ov_switch_s = DipRect::new(
+                    (hdr_scrolled.right() - 250.0).max(tab_ov_s.right() + 12.0),
+                    hdr_scrolled.y + 7.0,
+                    242.0,
+                    28.0,
+                );
+                l.monitor_header = Some(hdr_scrolled);
+                l.monitor_tab_telemetry = Some(tab_tel_s);
+                l.monitor_tab_overlay = Some(tab_ov_s);
+                l.monitor_overlay_switch = Some(ov_switch_s);
+
+                let cpu_y = hdr_scrolled.bottom() + 10.0;
+                let chart_h = 196.0;
+                let cpu_card = DipRect::new(body_x, cpu_y, body_w, chart_h);
+                let gpu_card = DipRect::new(body_x, cpu_card.bottom() + 10.0, body_w, chart_h);
+                let bot_y = gpu_card.bottom() + 10.0;
+                let half_w = ((body_w - 10.0) * 0.5).max(120.0);
+                let ram_card = DipRect::new(body_x, bot_y, half_w, 92.0);
+                let batt_card = DipRect::new(ram_card.right() + 10.0, bot_y, half_w, 92.0);
+                l.monitor_cpu_card = Some(cpu_card);
+                l.monitor_gpu_card = Some(gpu_card);
+                l.monitor_ram_card = Some(ram_card);
+                l.monitor_batt_card = Some(batt_card);
+                l.content_height =
+                    10.0 + 42.0 + 10.0 + chart_h + 10.0 + chart_h + 10.0 + 92.0 + 10.0;
+                return (win_size, l);
+            }
+            DashboardRailTab::Scenario => {
+                let modes: Vec<PowerMode> = PowerMode::ALL
+                    .into_iter()
+                    .filter(|m| self.snapshot.supported_modes.contains(m))
+                    .collect();
+                let mode_count = modes.len().max(1);
+                let perf_h = 112.0;
+                let perf_card = DipRect::new(body_x, scroll_viewport.y + 8.0, body_w, perf_h);
+                let perf_header =
+                    DipRect::new(perf_card.x + 14.0, perf_card.y + 10.0, body_w - 28.0, 22.0);
+                let mode_gap = 8.0;
+                let mode_inner_w = (body_w - 28.0).max(0.0);
+                let mode_w = ((mode_inner_w - mode_gap * (mode_count - 1) as f32)
+                    / mode_count as f32)
+                    .max(0.0);
+                let mode_y = perf_header.bottom() + 8.0;
+                let mode_rects: Vec<(PowerMode, DipRect)> = modes
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, m)| {
+                        (
+                            m,
+                            DipRect::new(
+                                perf_card.x + 14.0 + i as f32 * (mode_w + mode_gap),
+                                mode_y,
+                                mode_w,
+                                60.0,
+                            ),
+                        )
+                    })
+                    .collect();
+                let pane_top = perf_card.bottom() + 8.0;
+                let mut l = make_empty_layout();
+                l.perf_card = Some(perf_card);
+                l.perf_header = perf_header;
+                l.mode_rects = mode_rects;
+                l.embedded_pane = Some(DipRect::new(
+                    scroll_viewport.x + 8.0,
+                    pane_top,
+                    (scroll_viewport.width - 16.0).max(200.0),
+                    (scroll_viewport.bottom() - pane_top - 4.0).max(200.0),
+                ));
+                return (win_size, l);
+            }
+            DashboardRailTab::Home => {}
+        }
+
+        // Home workspace
+        let offset_y = TOPBAR_HEIGHT - self.scroll.scroll_y;
         let modes: Vec<PowerMode> = PowerMode::ALL
             .into_iter()
             .filter(|m| self.snapshot.supported_modes.contains(m))
             .collect();
         let mode_count = modes.len().max(1);
-
-        if self.active_tab == DashboardRailTab::Scenario {
-            // Scenario workspace: large descriptive Operating Modes + Full Fan Control + Open Tuning button.
-            let mut ry = 12.0_f32;
-            let perf_h = 178.0;
-            let perf_card = DipRect::new(body_x, offset_y + ry, body_w, perf_h);
-            let perf_header =
-                DipRect::new(perf_card.x + 14.0, perf_card.y + 12.0, body_w - 28.0, 22.0);
-            let mode_gap = 10.0;
-            let mode_inner_w = (body_w - 28.0).max(0.0);
-            let mode_w =
-                ((mode_inner_w - mode_gap * (mode_count - 1) as f32) / mode_count as f32).max(0.0);
-            let mode_y = perf_header.bottom() + 12.0;
-            let mode_rects = modes
-                .into_iter()
-                .enumerate()
-                .map(|(i, m)| {
-                    (
-                        m,
-                        DipRect::new(
-                            perf_card.x + 14.0 + i as f32 * (mode_w + mode_gap),
-                            mode_y,
-                            mode_w,
-                            116.0,
-                        ),
-                    )
-                })
-                .collect();
-            ry += perf_h + gap;
-
-            let fan_h = 250.0;
-            let fan_card = DipRect::new(body_x, offset_y + ry, body_w, fan_h);
-            let fan_header =
-                DipRect::new(fan_card.x + 14.0, fan_card.y + 12.0, body_w - 28.0, 22.0);
-            let toggle_y = fan_header.bottom() + 12.0;
-            let fan_toggle_w = (body_w - 28.0).max(0.0);
-            let f_gap = 8.0;
-            let f_btn_w = ((fan_toggle_w - f_gap * 2.0) / 3.0).max(0.0);
-            let fan_mode_rects = [
-                (
-                    FanControlMode::Auto,
-                    FAN_MODE_AUTO_ID,
-                    DipRect::new(fan_card.x + 14.0, toggle_y, f_btn_w, 36.0),
-                ),
-                (
-                    FanControlMode::Max,
-                    FAN_MODE_MAX_ID,
-                    DipRect::new(
-                        fan_card.x + 14.0 + (f_btn_w + f_gap),
-                        toggle_y,
-                        f_btn_w,
-                        36.0,
-                    ),
-                ),
-                (
-                    FanControlMode::Custom,
-                    FAN_MODE_CUSTOM_ID,
-                    DipRect::new(
-                        fan_card.x + 14.0 + 2.0 * (f_btn_w + f_gap),
-                        toggle_y,
-                        f_btn_w,
-                        36.0,
-                    ),
-                ),
-            ];
-            let sliders_y = toggle_y + 36.0 + 18.0;
-            let half_w = ((fan_toggle_w - 20.0) * 0.5).max(120.0);
-            let cpu_slider_header = DipRect::new(fan_card.x + 14.0, sliders_y, half_w, 22.0);
-            let cpu_slider_track = DipRect::new(
-                fan_card.x + 14.0,
-                cpu_slider_header.bottom() + 4.0,
-                half_w,
-                SpacingTokens::SLIDER_HIT_TARGET,
-            );
-            let gpu_slider_header =
-                DipRect::new(fan_card.x + 14.0 + half_w + 20.0, sliders_y, half_w, 22.0);
-            let gpu_slider_track = DipRect::new(
-                fan_card.x + 14.0 + half_w + 20.0,
-                gpu_slider_header.bottom() + 4.0,
-                half_w,
-                SpacingTokens::SLIDER_HIT_TARGET,
-            );
-            ry += fan_h + gap;
-
-            let tune_h = 88.0;
-            let tune_card = DipRect::new(body_x, offset_y + ry, body_w, tune_h);
-            let tune_btn = DipRect::new(
-                tune_card.right() - 204.0,
-                tune_card.center_y() - 18.0,
-                190.0,
-                36.0,
-            );
-            ry += tune_h + 12.0;
-
-            return (
-                win_size,
-                DashboardLayout {
-                    topbar_rect,
-                    power_badge_rect,
-                    minimize_rect,
-                    close_rect,
-                    rail_rect,
-                    rail_items,
-                    rail_status_rect,
-                    scroll_viewport,
-                    content_height: ry,
-                    perf_card,
-                    perf_header,
-                    mode_rects,
-                    telemetry_card: None,
-                    telemetry_header: DipRect::ZERO,
-                    cpu_gauge_rect: DipRect::ZERO,
-                    gpu_gauge_rect: DipRect::ZERO,
-                    fan_card,
-                    fan_header,
-                    tuning_btn_rect: None,
-                    fan_mode_rects,
-                    cpu_slider_header,
-                    cpu_slider_track,
-                    gpu_slider_header,
-                    gpu_slider_track,
-                    scenario_tuning_card: Some(tune_card),
-                    scenario_tuning_btn: Some(tune_btn),
-                    gpu_card: None,
-                    gpu_header: DipRect::ZERO,
-                    gpu_rects: Vec::new(),
-                    display_card: None,
-                    display_header: DipRect::ZERO,
-                    display_selector_rect: None,
-                    auto_refresh_rect: None,
-                    refresh_combo_rect: DipRect::ZERO,
-                    battery_rect: None,
-                },
-            );
-        }
-
-        // Home workspace
         let mut ry = 12.0_f32;
 
         // 1. Scenario / Operating Mode Strip
@@ -1306,14 +1624,14 @@ impl DashboardView {
                 rail_status_rect,
                 scroll_viewport,
                 content_height: ry,
-                perf_card,
+                perf_card: Some(perf_card),
                 perf_header,
                 mode_rects,
                 telemetry_card: Some(telemetry_card),
                 telemetry_header,
                 cpu_gauge_rect,
                 gpu_gauge_rect,
-                fan_card,
+                fan_card: Some(fan_card),
                 fan_header,
                 tuning_btn_rect: Some(tuning_btn_rect),
                 fan_mode_rects,
@@ -1321,8 +1639,6 @@ impl DashboardView {
                 cpu_slider_track,
                 gpu_slider_header,
                 gpu_slider_track,
-                scenario_tuning_card: None,
-                scenario_tuning_btn: None,
                 gpu_card,
                 gpu_header,
                 gpu_rects,
@@ -1332,6 +1648,17 @@ impl DashboardView {
                 auto_refresh_rect,
                 refresh_combo_rect,
                 battery_rect: Some(battery_rect),
+                monitor_header: None,
+                monitor_tab_telemetry: None,
+                monitor_tab_overlay: None,
+                monitor_overlay_switch: None,
+                monitor_cpu_card: None,
+                monitor_gpu_card: None,
+                monitor_ram_card: None,
+                monitor_batt_card: None,
+                settings_sub_bar: None,
+                settings_sub_tabs: None,
+                embedded_pane: None,
             },
         )
     }
@@ -1375,24 +1702,24 @@ impl DashboardView {
         border: Rgba,
         top_accent: Option<Rgba>,
     ) -> Result<(), RenderError> {
-        canvas.fill_rounded_rect(rect, 4.0, V5_CARD_BG)?;
-        // Crisp 1.0 DIP chamfered outline (angled top-right and bottom-left corners).
-        let c = 8.0_f32.min(rect.width * 0.15).min(rect.height * 0.15);
+        canvas.fill_rounded_rect(rect, 2.5, V5_CARD_BG)?;
+        // Crisp 1.0 DIP 45-degree chamfered outline (angled top-right and bottom-left corners).
+        let c = 9.0_f32.min(rect.width * 0.15).min(rect.height * 0.15);
         let pts = [
-            DipPoint::new(rect.x, rect.y + 4.0),
-            DipPoint::new(rect.x + 4.0, rect.y),
+            DipPoint::new(rect.x, rect.y + 2.5),
+            DipPoint::new(rect.x + 2.5, rect.y),
             DipPoint::new(rect.right() - c, rect.y),
             DipPoint::new(rect.right(), rect.y + c),
-            DipPoint::new(rect.right(), rect.bottom() - 4.0),
-            DipPoint::new(rect.right() - 4.0, rect.bottom()),
+            DipPoint::new(rect.right(), rect.bottom() - 2.5),
+            DipPoint::new(rect.right() - 2.5, rect.bottom()),
             DipPoint::new(rect.x + c, rect.bottom()),
             DipPoint::new(rect.x, rect.bottom() - c),
-            DipPoint::new(rect.x, rect.y + 4.0),
+            DipPoint::new(rect.x, rect.y + 2.5),
         ];
         canvas.draw_polyline(&pts, border, 1.0, false)?;
         if let Some(acc) = top_accent {
             canvas.fill_rect(
-                DipRect::new(rect.x + 14.0, rect.y, 44.0_f32.min(rect.width * 0.35), 2.5),
+                DipRect::new(rect.x + 14.0, rect.y, 48.0_f32.min(rect.width * 0.35), 2.5),
                 acc,
             )?;
         }
@@ -1641,17 +1968,17 @@ impl DashboardView {
             canvas.draw_line(p0, p1, V5_TEXT_MUTED.with_alpha(150), 1.2, false)?;
         }
 
+        let norm_temp = temp_c.filter(|v| v.is_finite());
         // Value arc (25°C..=100°C mapped to 0.0..=1.0)
-        if let Some(tc) = temp_c.filter(|v| v.is_finite()) {
+        if let Some(tc) = norm_temp {
             let norm = ((tc as f32 - 25.0) / 75.0).clamp(0.05, 1.0);
+            let mode_tint = mode_accent(self.snapshot.active_mode);
             let arc_color = if tc >= 85.0 {
                 V5_TURBO_RED
             } else if tc >= 70.0 {
                 V5_PERF_AMBER
-            } else if self.snapshot.active_mode == PowerMode::Turbo {
-                V5_TURBO_RED
             } else {
-                V5_CYAN
+                mode_tint
             };
             let fill_segs = ((segments as f32 * norm).round() as usize).max(2);
             let mut val_pts = Vec::with_capacity(fill_segs + 1);
@@ -1754,15 +2081,18 @@ impl DashboardView {
         ctx: &ViewContext,
         now: Instant,
     ) -> Result<(), RenderError> {
+        let Some(fan_card) = layout.fan_card else {
+            return Ok(());
+        };
         let accent = mode_accent(self.snapshot.active_mode);
-        Self::draw_v5_card(canvas, layout.fan_card, V5_BORDER, Some(V5_CYAN))?;
+        Self::draw_v5_card(canvas, fan_card, V5_BORDER, Some(accent))?;
         Self::draw_v5_header(
             canvas,
             layout.fan_header,
             "Lucide.Fan",
             &ctx.tr(StringKey::Fan_Control).to_uppercase(),
             None,
-            V5_CYAN,
+            accent,
             ctx,
         )?;
         if let Some(tbtn) = layout.tuning_btn_rect {
@@ -1979,6 +2309,373 @@ impl DashboardView {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn draw_monitoring_series_card(
+        &self,
+        canvas: &mut Canvas<'_>,
+        rect: DipRect,
+        title: &str,
+        icon_key: &'static str,
+        line_color: Rgba,
+        temp_c: Option<f64>,
+        watts: Option<f64>,
+        rpm: Option<u32>,
+        is_gpu: bool,
+        ctx: &ViewContext,
+    ) -> Result<(), RenderError> {
+        Self::draw_v5_card(canvas, rect, V5_BORDER, Some(line_color))?;
+        let header = DipRect::new(rect.x + 14.0, rect.y + 9.0, rect.width - 28.0, 22.0);
+        let temp_str = format_pill_temperature(temp_c, self.snapshot.temperature_unit);
+        let power_str =
+            preysense_i18n::format_watts(ctx.locale, watts.filter(|v| v.is_finite() && *v >= 0.0));
+        let rpm_str = format_rpm(rpm);
+        let stats_summary = format!("{temp_str}  •  {power_str}  •  {rpm_str}");
+        Self::draw_v5_header(canvas, header, icon_key, title, None, line_color, ctx)?;
+
+        let stats_fmt = TextFormatKey::new(
+            TypographyTokens::FONT_FAMILY,
+            11.5,
+            TextWeight::SemiBold,
+            ctx.locale.code(),
+        )
+        .with_tabular(true)
+        .with_align(TextAlign::Trailing, VerticalAlign::Center);
+        canvas.draw_text(
+            &stats_summary,
+            DipRect::new(rect.x + 220.0, rect.y + 9.0, rect.width - 236.0, 22.0),
+            &stats_fmt,
+            V5_TEXT_PRIMARY,
+            None,
+        )?;
+
+        let plot = DipRect::new(
+            rect.x + 14.0,
+            rect.y + 37.0,
+            (rect.width - 28.0).max(80.0),
+            (rect.height - 62.0).max(40.0),
+        );
+        canvas.fill_rounded_rect(plot, 2.5, Rgba::from_rgb(0x09, 0x0D, 0x15))?;
+        canvas.stroke_rounded_rect(plot, 2.5, V5_BORDER, 1.0)?;
+
+        for step in 1..4 {
+            let gy = plot.y + plot.height * (step as f32 / 4.0);
+            canvas.draw_line(
+                DipPoint::new(plot.x + 1.0, gy),
+                DipPoint::new(plot.right() - 1.0, gy),
+                V5_BORDER.with_alpha(130),
+                1.0,
+                false,
+            )?;
+        }
+
+        let scale_fmt = TextFormatKey::new(
+            TypographyTokens::FONT_FAMILY,
+            9.5,
+            TextWeight::Medium,
+            ctx.locale.code(),
+        )
+        .with_tabular(true)
+        .with_align(TextAlign::Leading, VerticalAlign::Center);
+        canvas.draw_text(
+            "100°",
+            DipRect::new(plot.x + 6.0, plot.y + 2.0, 40.0, 14.0),
+            &scale_fmt,
+            V5_TEXT_MUTED,
+            None,
+        )?;
+        canvas.draw_text(
+            "25°",
+            DipRect::new(plot.x + 6.0, plot.bottom() - 16.0, 40.0, 14.0),
+            &scale_fmt,
+            V5_TEXT_MUTED,
+            None,
+        )?;
+
+        let n = self.monitoring_history.len();
+        if n > 0 {
+            let max_slots = (MONITORING_HISTORY_CAP - 1) as f32;
+            let start_slot = MONITORING_HISTORY_CAP.saturating_sub(n);
+            let mut temp_pts = Vec::with_capacity(n);
+            let mut pwr_pts = Vec::with_capacity(n);
+            let max_watts = self
+                .monitoring_history
+                .iter()
+                .filter_map(|s| if is_gpu { s.gpu_power_w } else { s.cpu_power_w })
+                .fold(60.0_f32, f32::max)
+                .max(30.0);
+
+            for (idx, s) in self.monitoring_history.iter().enumerate() {
+                let x = plot.x
+                    + 6.0
+                    + (plot.width - 12.0) * ((start_slot + idx) as f32 / max_slots.max(1.0));
+                if let Some(t) = if is_gpu { s.gpu_temp_c } else { s.cpu_temp_c } {
+                    let norm_t = ((t - 25.0) / 75.0).clamp(0.02, 0.98);
+                    let y = plot.bottom() - 4.0 - (plot.height - 8.0) * norm_t;
+                    temp_pts.push(DipPoint::new(x, y));
+                }
+                if let Some(w) = if is_gpu { s.gpu_power_w } else { s.cpu_power_w } {
+                    let norm_w = (w / max_watts).clamp(0.02, 0.96);
+                    let y = plot.bottom() - 4.0 - (plot.height - 8.0) * norm_w;
+                    pwr_pts.push(DipPoint::new(x, y));
+                }
+            }
+
+            for pt in &temp_pts {
+                canvas.draw_line(
+                    DipPoint::new(pt.x, pt.y),
+                    DipPoint::new(pt.x, plot.bottom() - 1.0),
+                    line_color.with_alpha(34),
+                    3.0,
+                    false,
+                )?;
+            }
+            if pwr_pts.len() >= 2 {
+                canvas.draw_polyline(&pwr_pts, V5_PERF_AMBER.with_alpha(185), 1.5, false)?;
+            }
+            if temp_pts.len() >= 2 {
+                canvas.draw_polyline(&temp_pts, line_color.with_alpha(64), 5.0, false)?;
+                canvas.draw_polyline(&temp_pts, line_color, 2.0, false)?;
+            }
+            if let Some(&last) = temp_pts.last() {
+                canvas.fill_ellipse(last, 3.5, 3.5, line_color)?;
+            }
+        } else {
+            let empty_fmt = TextFormatKey::new(
+                TypographyTokens::FONT_FAMILY,
+                11.0,
+                TextWeight::Normal,
+                ctx.locale.code(),
+            )
+            .with_align(TextAlign::Center, VerticalAlign::Center);
+            canvas.draw_text(
+                "Awaiting live hardware samples…",
+                plot,
+                &empty_fmt,
+                V5_TEXT_MUTED,
+                None,
+            )?;
+        }
+
+        let foot_y = rect.bottom() - 21.0;
+        let axis_fmt = TextFormatKey::new(
+            TypographyTokens::FONT_FAMILY,
+            10.0,
+            TextWeight::Medium,
+            ctx.locale.code(),
+        )
+        .with_align(TextAlign::Leading, VerticalAlign::Center);
+        canvas.draw_text(
+            "-60s",
+            DipRect::new(plot.x, foot_y, 44.0, 16.0),
+            &axis_fmt,
+            V5_TEXT_MUTED,
+            None,
+        )?;
+        let mid_fmt = axis_fmt.with_align(TextAlign::Center, VerticalAlign::Center);
+        canvas.draw_text(
+            "-30s",
+            DipRect::new(plot.center_x() - 24.0, foot_y, 48.0, 16.0),
+            &mid_fmt,
+            V5_TEXT_MUTED,
+            None,
+        )?;
+        let now_fmt = axis_fmt.with_align(TextAlign::Trailing, VerticalAlign::Center);
+        canvas.draw_text(
+            "Now  |  Temp (°C) · Power (W)",
+            DipRect::new(plot.right() - 220.0, foot_y, 220.0, 16.0),
+            &now_fmt,
+            V5_TEXT_SECONDARY,
+            None,
+        )?;
+        Ok(())
+    }
+
+    fn draw_monitoring_ram_and_battery(
+        &self,
+        canvas: &mut Canvas<'_>,
+        layout: &DashboardLayout,
+        accent: Rgba,
+        ctx: &ViewContext,
+    ) -> Result<(), RenderError> {
+        if let Some(ram_r) = layout.monitor_ram_card {
+            Self::draw_v5_card(canvas, ram_r, V5_BORDER, Some(V5_CYAN))?;
+            Self::draw_v5_header(
+                canvas,
+                DipRect::new(ram_r.x + 14.0, ram_r.y + 10.0, ram_r.width - 28.0, 22.0),
+                "Lucide.Cpu",
+                "SYSTEM MEMORY (RAM)",
+                self.snapshot
+                    .ram_percent
+                    .map(|p| format!("{p}%"))
+                    .as_deref(),
+                V5_CYAN,
+                ctx,
+            )?;
+            let ram_str = match (self.snapshot.ram_used_gb, self.snapshot.ram_total_gb) {
+                (Some(used), Some(total)) if used.is_finite() && total.is_finite() => {
+                    format!("{used:.1} GB / {total:.1} GB")
+                }
+                _ => EM_DASH.to_string(),
+            };
+            let val_fmt = TextFormatKey::new(
+                TypographyTokens::FONT_FAMILY,
+                13.5,
+                TextWeight::Bold,
+                ctx.locale.code(),
+            )
+            .with_tabular(true)
+            .with_align(TextAlign::Leading, VerticalAlign::Center);
+            canvas.draw_text(
+                &ram_str,
+                DipRect::new(ram_r.x + 14.0, ram_r.y + 38.0, ram_r.width - 28.0, 22.0),
+                &val_fmt,
+                V5_TEXT_PRIMARY,
+                None,
+            )?;
+            let bar = DipRect::new(
+                ram_r.x + 14.0,
+                ram_r.bottom() - 20.0,
+                ram_r.width - 28.0,
+                6.0,
+            );
+            canvas.fill_rounded_rect(bar, 2.0, V5_BORDER)?;
+            if let Some(pct) = self.snapshot.ram_percent {
+                let w = bar.width * (f32::from(pct.min(100)) / 100.0);
+                if w > 0.5 {
+                    canvas.fill_rounded_rect(
+                        DipRect::new(bar.x, bar.y, w, bar.height),
+                        2.0,
+                        V5_CYAN,
+                    )?;
+                }
+            }
+        }
+        if let Some(batt_r) = layout.monitor_batt_card {
+            Self::draw_v5_card(canvas, batt_r, V5_BORDER, Some(accent))?;
+            let (icon, b_color) = self.battery_icon_and_color();
+            let pct = self
+                .snapshot
+                .battery_percent
+                .map(|p| format!("{p}%"))
+                .unwrap_or_else(|| EM_DASH.to_string());
+            Self::draw_v5_header(
+                canvas,
+                DipRect::new(batt_r.x + 14.0, batt_r.y + 10.0, batt_r.width - 28.0, 22.0),
+                icon,
+                &ctx.tr(StringKey::Battery).to_uppercase(),
+                Some(&pct),
+                b_color,
+                ctx,
+            )?;
+            let src = self.power_badge_label(ctx);
+            let watts = format_signed_watts(ctx.locale, self.snapshot.battery_power_watts);
+            let val_fmt = TextFormatKey::new(
+                TypographyTokens::FONT_FAMILY,
+                12.5,
+                TextWeight::SemiBold,
+                ctx.locale.code(),
+            )
+            .with_tabular(true)
+            .with_align(TextAlign::Leading, VerticalAlign::Center)
+            .with_ellipsis(true);
+            canvas.draw_text(
+                &format!("{src}  •  {watts}"),
+                DipRect::new(batt_r.x + 14.0, batt_r.y + 38.0, batt_r.width - 28.0, 22.0),
+                &val_fmt,
+                V5_TEXT_PRIMARY,
+                None,
+            )?;
+            let bar = DipRect::new(
+                batt_r.x + 14.0,
+                batt_r.bottom() - 20.0,
+                batt_r.width - 28.0,
+                6.0,
+            );
+            canvas.fill_rounded_rect(bar, 2.0, V5_BORDER)?;
+            if let Some(p) = self.snapshot.battery_percent {
+                let w = bar.width * (f32::from(p.min(100)) / 100.0);
+                if w > 0.5 {
+                    canvas.fill_rounded_rect(
+                        DipRect::new(bar.x, bar.y, w, bar.height),
+                        2.0,
+                        b_color,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_embedded_settings_width(&self, pane: DipRect) {
+        self.settings_view.borrow_mut().embedded_width_dip = Some(pane.width);
+        self.personalization_view.borrow_mut().embedded_width_dip = Some(pane.width);
+        self.hotkeys_view.borrow_mut().embedded_width_dip = Some(pane.width);
+        self.diagnostics_view.borrow_mut().embedded_width_dip = Some(pane.width);
+    }
+
+    fn draw_embedded_child(
+        &self,
+        canvas: &mut Canvas<'_>,
+        pane: DipRect,
+        ctx: &ViewContext,
+    ) -> Result<(), RenderError> {
+        let local_bounds = DipRect::new(0.0, 0.0, pane.width, pane.height);
+        let hw_ctx = self.embedded_hw_ctx(ctx);
+        canvas.push_clip(pane);
+        canvas.push_transform(Matrix3x2 {
+            m11: 1.0,
+            m12: 0.0,
+            m21: 0.0,
+            m22: 1.0,
+            m31: pane.x,
+            m32: pane.y,
+        });
+        let res = (|| -> Result<(), RenderError> {
+            match self.active_tab {
+                DashboardRailTab::Scenario => {
+                    self.tuning.borrow().draw(canvas, local_bounds, &hw_ctx)
+                }
+                DashboardRailTab::Lighting => {
+                    self.keyboard.borrow().draw(canvas, local_bounds, &hw_ctx)
+                }
+                DashboardRailTab::Monitoring if self.monitoring_overlay_studio => {
+                    self.metrics.borrow().draw(canvas, local_bounds, &hw_ctx)
+                }
+                DashboardRailTab::Games => self.games.borrow().draw(canvas, local_bounds, &hw_ctx),
+                DashboardRailTab::Settings => {
+                    let surface = Self::settings_surface_for_sub_tab(self.settings_sub_tab);
+                    let sub_ctx = self.embedded_settings_ctx(ctx, surface, pane);
+                    match self.settings_sub_tab {
+                        SettingsSubTab::General => {
+                            let view = self.settings_view.borrow();
+                            let frame = view.build_frame(&sub_ctx, pane.height);
+                            view.paint(canvas, &frame, &sub_ctx)
+                        }
+                        SettingsSubTab::Personalization => {
+                            let view = self.personalization_view.borrow();
+                            let frame = view.build_frame(&sub_ctx, pane.height);
+                            view.paint(canvas, &frame, &sub_ctx)
+                        }
+                        SettingsSubTab::Hotkeys => {
+                            let view = self.hotkeys_view.borrow();
+                            let frame = view.build_frame(&sub_ctx, pane.height);
+                            view.paint(canvas, &frame, &sub_ctx)
+                        }
+                        SettingsSubTab::Diagnostics => {
+                            let view = self.diagnostics_view.borrow();
+                            let frame = view.build_frame(&sub_ctx, pane.height);
+                            view.paint(canvas, &frame, &sub_ctx)
+                        }
+                    }
+                }
+                _ => Ok(()),
+            }
+        })();
+        canvas.pop_transform();
+        canvas.pop_clip();
+        res
+    }
+
     fn slider_rect_for_id(&self, id: &str, layout: &DashboardLayout) -> Option<DipRect> {
         match id {
             FAN_CPU_SLIDER_ID => Some(layout.cpu_slider_track),
@@ -2080,69 +2777,147 @@ impl NativeView for DashboardView {
             next_id += 1;
         }
 
-        for (fmode, id, rect) in &layout.fan_mode_rects {
-            let label = match fmode {
-                FanControlMode::Auto => ctx.tr(StringKey::Auto),
-                FanControlMode::Max => ctx.tr(StringKey::Max),
-                FanControlMode::Custom => ctx.tr(StringKey::Custom),
-            };
-            frame.controls.push(
-                ControlRecord::button(
+        if layout.monitor_header.is_some() {
+            if let Some(r) = layout.monitor_tab_telemetry {
+                frame.controls.push(
+                    ControlRecord::button(
+                        next_id,
+                        MONITOR_TAB_TELEMETRY_ID,
+                        "Live Graphs",
+                        r,
+                        true,
+                    )
+                    .with_selected(!self.monitoring_overlay_studio),
+                );
+                next_id += 1;
+            }
+            if let Some(r) = layout.monitor_tab_overlay {
+                frame.controls.push(
+                    ControlRecord::button(
+                        next_id,
+                        MONITOR_TAB_OVERLAY_ID,
+                        "Overlay Studio",
+                        r,
+                        true,
+                    )
+                    .with_selected(self.monitoring_overlay_studio),
+                );
+                next_id += 1;
+            }
+            if let Some(r) = layout.monitor_overlay_switch {
+                frame.controls.push(ControlRecord::toggle(
                     next_id,
-                    *id,
-                    label,
-                    *rect,
+                    MONITOR_OVERLAY_TOGGLE_ID,
+                    ctx.tr(StringKey::Enable_Metrics_Overlay),
+                    r,
+                    self.metrics.borrow().overlay_enabled,
+                    true,
+                ));
+                next_id += 1;
+            }
+        }
+
+        if let Some(tabs) = layout.settings_sub_tabs {
+            for (sub, id, rect) in tabs {
+                frame.controls.push(
+                    ControlRecord::button(
+                        next_id,
+                        id,
+                        Self::settings_sub_tab_label(sub, ctx),
+                        rect,
+                        true,
+                    )
+                    .with_selected(self.settings_sub_tab == sub),
+                );
+                next_id += 1;
+            }
+        }
+
+        if self.active_tab == DashboardRailTab::Home {
+            for (fmode, id, rect) in &layout.fan_mode_rects {
+                let label = match fmode {
+                    FanControlMode::Auto => ctx.tr(StringKey::Auto),
+                    FanControlMode::Max => ctx.tr(StringKey::Max),
+                    FanControlMode::Custom => ctx.tr(StringKey::Custom),
+                };
+                frame.controls.push(
+                    ControlRecord::button(
+                        next_id,
+                        *id,
+                        label,
+                        *rect,
+                        self.snapshot.fan_controls_enabled,
+                    )
+                    .with_selected(self.snapshot.fan_mode == *fmode),
+                );
+                next_id += 1;
+            }
+
+            if self.snapshot.fan_mode == FanControlMode::Custom {
+                frame.controls.push(ControlRecord::slider(
+                    next_id,
+                    FAN_CPU_SLIDER_ID,
+                    ctx.tr(StringKey::CPU_Fan),
+                    layout.cpu_slider_track,
+                    preysense_ui::uia::UiaRangeState {
+                        value: self.cpu_boost_slider.draft_value,
+                        min: 0.0,
+                        max: 100.0,
+                        small_change: 5.0,
+                        large_change: 10.0,
+                    },
                     self.snapshot.fan_controls_enabled,
-                )
-                .with_selected(self.snapshot.fan_mode == *fmode),
-            );
-            next_id += 1;
+                ));
+                next_id += 1;
+                frame.controls.push(ControlRecord::slider(
+                    next_id,
+                    FAN_GPU_SLIDER_ID,
+                    ctx.tr(StringKey::GPU_Fan),
+                    layout.gpu_slider_track,
+                    preysense_ui::uia::UiaRangeState {
+                        value: self.gpu_boost_slider.draft_value,
+                        min: 0.0,
+                        max: 100.0,
+                        small_change: 5.0,
+                        large_change: 10.0,
+                    },
+                    self.snapshot.fan_controls_enabled,
+                ));
+                next_id += 1;
+            }
         }
 
-        if self.snapshot.fan_mode == FanControlMode::Custom
-            || self.active_tab == DashboardRailTab::Scenario
+        if self.active_tab == DashboardRailTab::Settings
+            && let Some(pane) = layout.embedded_pane
         {
-            frame.controls.push(ControlRecord::slider(
-                next_id,
-                FAN_CPU_SLIDER_ID,
-                ctx.tr(StringKey::CPU_Fan),
-                layout.cpu_slider_track,
-                preysense_ui::uia::UiaRangeState {
-                    value: self.cpu_boost_slider.draft_value,
-                    min: 0.0,
-                    max: 100.0,
-                    small_change: 5.0,
-                    large_change: 10.0,
-                },
-                self.snapshot.fan_controls_enabled,
-            ));
-            next_id += 1;
-            frame.controls.push(ControlRecord::slider(
-                next_id,
-                FAN_GPU_SLIDER_ID,
-                ctx.tr(StringKey::GPU_Fan),
-                layout.gpu_slider_track,
-                preysense_ui::uia::UiaRangeState {
-                    value: self.gpu_boost_slider.draft_value,
-                    min: 0.0,
-                    max: 100.0,
-                    small_change: 5.0,
-                    large_change: 10.0,
-                },
-                self.snapshot.fan_controls_enabled,
-            ));
-            next_id += 1;
-        }
-
-        if let Some(tune_btn) = layout.scenario_tuning_btn {
-            frame.controls.push(ControlRecord::button(
-                next_id,
-                ids::NAV_TUNING,
-                ctx.tr(StringKey::Tuning),
-                tune_btn,
-                true,
-            ));
-            next_id += 1;
+            self.sync_embedded_settings_width(pane);
+            let surface = Self::settings_surface_for_sub_tab(self.settings_sub_tab);
+            let sub_ctx = self.embedded_settings_ctx(ctx, surface, pane);
+            let child_frame = match self.settings_sub_tab {
+                SettingsSubTab::General => self
+                    .settings_view
+                    .borrow()
+                    .build_frame(&sub_ctx, pane.height),
+                SettingsSubTab::Personalization => self
+                    .personalization_view
+                    .borrow()
+                    .build_frame(&sub_ctx, pane.height),
+                SettingsSubTab::Hotkeys => self
+                    .hotkeys_view
+                    .borrow()
+                    .build_frame(&sub_ctx, pane.height),
+                SettingsSubTab::Diagnostics => self
+                    .diagnostics_view
+                    .borrow()
+                    .build_frame(&sub_ctx, pane.height),
+            };
+            for mut ctrl in child_frame.controls {
+                ctrl.id = next_id;
+                ctrl.rect.x += pane.x;
+                ctrl.rect.y += pane.y;
+                frame.controls.push(ctrl);
+                next_id += 1;
+            }
         }
 
         if layout.gpu_card.is_some() {
@@ -2288,7 +3063,7 @@ impl NativeView for DashboardView {
         next_id += 1;
 
         for entry in &layout.rail_items {
-            let selected = entry.tab == Some(self.active_tab);
+            let selected = entry.tab == self.active_tab;
             frame.controls.push(
                 ControlRecord::button(
                     next_id,
@@ -2480,6 +3255,11 @@ impl NativeView for DashboardView {
             )?;
         }
 
+        if self.active_tab == DashboardRailTab::Settings
+            && let Some(pane) = layout.embedded_pane
+        {
+            self.sync_embedded_settings_width(pane);
+        }
         // Left Navigation Rail
         canvas.fill_rect(layout.rail_rect, V5_RAIL_BG)?;
         canvas.draw_line(
@@ -2490,10 +3270,10 @@ impl NativeView for DashboardView {
             false,
         )?;
         for entry in &layout.rail_items {
-            let selected = entry.tab == Some(self.active_tab);
+            let selected = entry.tab == self.active_tab;
             let st = self.state_for(entry.id, true);
             let bg = if selected {
-                Rgba::lerp_transition(V5_RAIL_BG, V5_CYAN, 0.14)
+                Rgba::lerp_transition(V5_RAIL_BG, active_accent, 0.14)
             } else if st.pressed {
                 V5_TILE_PRESSED
             } else if st.hovered {
@@ -2502,7 +3282,7 @@ impl NativeView for DashboardView {
                 Rgba::TRANSPARENT
             };
             if bg.a > 0 {
-                canvas.fill_rounded_rect(entry.rect, 4.0, bg)?;
+                canvas.fill_rounded_rect(entry.rect, 3.0, bg)?;
             }
             if selected {
                 canvas.fill_rounded_rect(
@@ -2513,11 +3293,11 @@ impl NativeView for DashboardView {
                         entry.rect.height - 12.0,
                     ),
                     1.5,
-                    V5_CYAN,
+                    active_accent,
                 )?;
             }
             let icon_fg = if selected {
-                V5_CYAN
+                active_accent
             } else if st.hovered {
                 V5_TEXT_PRIMARY
             } else {
@@ -2561,15 +3341,15 @@ impl NativeView for DashboardView {
                     DipPoint::new(entry.rect.right() - 12.0, entry.rect.center_y()),
                     3.5,
                     3.5,
-                    V5_CYAN,
+                    active_accent,
                 )?;
             }
         }
 
         if !layout.rail_status_rect.is_empty() {
             let sr = layout.rail_status_rect;
-            canvas.fill_rounded_rect(sr, 4.0, V5_CARD_BG)?;
-            canvas.stroke_rounded_rect(sr, 4.0, active_accent.with_alpha(120), 1.0)?;
+            canvas.fill_rounded_rect(sr, 3.0, V5_CARD_BG)?;
+            canvas.stroke_rounded_rect(sr, 3.0, active_accent.with_alpha(120), 1.0)?;
             let cap_fmt = TextFormatKey::new(
                 TypographyTokens::FONT_FAMILY,
                 10.0,
@@ -2604,61 +3384,52 @@ impl NativeView for DashboardView {
         // Scrollable Right Workspace
         canvas.push_clip(layout.scroll_viewport);
 
-        // 1. Scenario / Operating Mode Card
-        Self::draw_v5_card(canvas, layout.perf_card, V5_BORDER, Some(active_accent))?;
-        let ac_tag = if self.snapshot.available_modes.contains(&PowerMode::Turbo) {
-            None
-        } else {
-            Some("AC Required for Turbo")
-        };
-        Self::draw_v5_header(
-            canvas,
-            layout.perf_header,
-            "Lucide.Gauge",
-            "SCENARIO / OPERATING MODE",
-            ac_tag,
-            active_accent,
-            ctx,
-        )?;
-        for (mode, rect) in &layout.mode_rects {
-            let id = Self::mode_automation_id(*mode);
-            let enabled = self.snapshot.available_modes.contains(mode);
-            let selected = self.snapshot.active_mode == *mode;
-            let desc = if self.active_tab == DashboardRailTab::Scenario {
-                Some(match mode {
-                    PowerMode::Eco => "Maximum battery life & minimal acoustic profile",
-                    PowerMode::Quiet => "Low fan noise for study or media playback",
-                    PowerMode::Balanced => "Adaptive daily power & thermal balance",
-                    PowerMode::Performance => "Extreme GPU overclock & sustained clocks",
-                    PowerMode::Turbo => "Full GPU OC, Turbo boost & max cooling (AC)",
-                })
-            } else {
+        // 1. Scenario / Operating Mode Card (Home & Scenario)
+        if let Some(perf_card) = layout.perf_card {
+            Self::draw_v5_card(canvas, perf_card, V5_BORDER, Some(active_accent))?;
+            let ac_tag = if self.snapshot.available_modes.contains(&PowerMode::Turbo) {
                 None
+            } else {
+                Some("AC Required for Turbo")
             };
-            self.draw_v5_mode_tile(
+            Self::draw_v5_header(
                 canvas,
-                *rect,
-                power_mode_icon(*mode),
-                ctx.tr(power_mode_label_key(*mode)),
-                desc,
-                selected,
-                self.state_for(id, enabled),
-                mode_accent(*mode),
+                layout.perf_header,
+                "Lucide.Gauge",
+                "SCENARIO / OPERATING MODE",
+                ac_tag,
+                active_accent,
                 ctx,
-                id,
             )?;
+            for (mode, rect) in &layout.mode_rects {
+                let id = Self::mode_automation_id(*mode);
+                let enabled = self.snapshot.available_modes.contains(mode);
+                let selected = self.snapshot.active_mode == *mode;
+                self.draw_v5_mode_tile(
+                    canvas,
+                    *rect,
+                    power_mode_icon(*mode),
+                    ctx.tr(power_mode_label_key(*mode)),
+                    None,
+                    selected,
+                    self.state_for(id, enabled),
+                    mode_accent(*mode),
+                    ctx,
+                    id,
+                )?;
+            }
         }
 
         // 2. Telemetry Radial Arc Gauges Card (Home tab)
         if let Some(tel_card) = layout.telemetry_card {
-            Self::draw_v5_card(canvas, tel_card, V5_BORDER, Some(V5_CYAN))?;
+            Self::draw_v5_card(canvas, tel_card, V5_BORDER, Some(active_accent))?;
             Self::draw_v5_header(
                 canvas,
                 layout.telemetry_header,
                 "Lucide.Activity",
                 "SYSTEM MONITORING",
                 None,
-                V5_CYAN,
+                active_accent,
                 ctx,
             )?;
             self.draw_radial_gauge(
@@ -2691,65 +3462,109 @@ impl NativeView for DashboardView {
             )?;
         }
 
-        // 3. Fan Control Card (Home & Scenario)
+        // 3. Fan Control Card (Home)
         self.draw_fan_card(canvas, &layout, &v5_theme, ctx, now)?;
 
-        // 4. Scenario Full Tuning Card
-        if let (Some(sc_card), Some(sc_btn)) =
-            (layout.scenario_tuning_card, layout.scenario_tuning_btn)
-        {
-            Self::draw_v5_card(canvas, sc_card, V5_BORDER, Some(V5_CYAN))?;
-            let title_fmt = TextFormatKey::new(
-                TypographyTokens::FONT_FAMILY,
-                13.0,
-                TextWeight::Bold,
-                ctx.locale.code(),
-            )
-            .with_align(TextAlign::Leading, VerticalAlign::Center);
-            canvas.draw_text(
-                "ADVANCED COOLING & CPU / GPU TUNING",
-                DipRect::new(
-                    sc_card.x + 16.0,
-                    sc_card.y + 16.0,
-                    sc_card.width - 240.0,
-                    22.0,
+        // 4. Monitoring Header & Live 60s Time-Series Charts
+        if layout.monitor_header.is_some() {
+            if let Some(hdr) = layout.monitor_header {
+                Self::draw_v5_card(canvas, hdr, V5_BORDER, Some(active_accent))?;
+            }
+            for (rect, id, label, active) in [
+                (
+                    layout.monitor_tab_telemetry,
+                    MONITOR_TAB_TELEMETRY_ID,
+                    "Live Graphs",
+                    !self.monitoring_overlay_studio,
                 ),
-                &title_fmt,
-                V5_TEXT_PRIMARY,
-                None,
-            )?;
-            let sub_fmt = TextFormatKey::new(
-                TypographyTokens::FONT_FAMILY,
-                11.5,
-                TextWeight::Normal,
-                ctx.locale.code(),
-            )
-            .with_align(TextAlign::Leading, VerticalAlign::Center)
-            .with_ellipsis(true);
-            canvas.draw_text(
-                "Multi-point fan curves, CPU PL1 / PL2 limits, thermal PROCHOT, and GPU cap",
-                DipRect::new(
-                    sc_card.x + 16.0,
-                    sc_card.y + 42.0,
-                    sc_card.width - 240.0,
-                    20.0,
+                (
+                    layout.monitor_tab_overlay,
+                    MONITOR_TAB_OVERLAY_ID,
+                    "Overlay Studio",
+                    self.monitoring_overlay_studio,
                 ),
-                &sub_fmt,
-                V5_TEXT_SECONDARY,
-                None,
-            )?;
-            let st = self.state_for(ids::NAV_TUNING, true);
-            let mut b = Button::primary("Open Tuning Workspace");
-            b.state = st;
-            b.automation_id = ids::NAV_TUNING.to_string();
-            b.draw_with_motion(
+            ] {
+                if let Some(r) = rect {
+                    let st = self.state_for(id, true);
+                    let mut btn = if active {
+                        Button::primary(label)
+                    } else {
+                        Button::new(label, ButtonVariant::Subtle)
+                    };
+                    btn.state = st;
+                    btn.automation_id = id.to_string();
+                    btn.draw(canvas, r, &v5_theme, ctx.locale.code())?;
+                }
+            }
+            if let Some(sw_rect) = layout.monitor_overlay_switch {
+                let sw = SettingSwitchRow {
+                    title: ctx.tr(StringKey::Enable_Metrics_Overlay).to_string(),
+                    icon_key: None,
+                    warning_tooltip: None,
+                    switch: RectangularSwitch {
+                        checked: self.metrics.borrow().overlay_enabled,
+                        on_text: None,
+                        off_text: None,
+                        state: self.state_for(MONITOR_OVERLAY_TOGGLE_ID, true),
+                        automation_id: MONITOR_OVERLAY_TOGGLE_ID.to_string(),
+                    },
+                };
+                sw.draw(canvas, sw_rect, &v5_theme, ctx.locale.code())?;
+            }
+        }
+        if let Some(cpu_c) = layout.monitor_cpu_card {
+            self.draw_monitoring_series_card(
                 canvas,
-                sc_btn,
-                &v5_theme,
-                ctx.locale.code(),
-                &self.motion,
-                hash_control_id(ids::NAV_TUNING),
+                cpu_c,
+                "CPU TELEMETRY — 60S WINDOW",
+                "Lucide.Cpu",
+                active_accent,
+                self.snapshot.cpu_temp_c,
+                self.snapshot.cpu_power_watts,
+                self.snapshot.cpu_rpm,
+                false,
+                ctx,
             )?;
+        }
+        if let Some(gpu_c) = layout.monitor_gpu_card {
+            self.draw_monitoring_series_card(
+                canvas,
+                gpu_c,
+                "GPU TELEMETRY — 60S WINDOW",
+                "Lucide.CircuitBoard",
+                V5_CYAN,
+                self.snapshot.gpu_temp_c,
+                self.snapshot.gpu_power_watts,
+                self.snapshot.gpu_rpm,
+                true,
+                ctx,
+            )?;
+        }
+        if layout.monitor_ram_card.is_some() || layout.monitor_batt_card.is_some() {
+            self.draw_monitoring_ram_and_battery(canvas, &layout, active_accent, ctx)?;
+        }
+
+        // 5. Settings Sub-Tab Strip
+        if let (Some(sub_bar), Some(tabs)) = (layout.settings_sub_bar, layout.settings_sub_tabs) {
+            Self::draw_v5_card(canvas, sub_bar, V5_BORDER, Some(active_accent))?;
+            for (sub, id, r) in tabs {
+                let active = self.settings_sub_tab == sub;
+                let st = self.state_for(id, true);
+                let label = Self::settings_sub_tab_label(sub, ctx);
+                let mut btn = if active {
+                    Button::primary(&label)
+                } else {
+                    Button::new(&label, ButtonVariant::Subtle)
+                };
+                btn.state = st;
+                btn.automation_id = id.to_string();
+                btn.draw(canvas, r, &v5_theme, ctx.locale.code())?;
+            }
+        }
+
+        // 6. Embedded In-Place Workspace
+        if let Some(pane) = layout.embedded_pane {
+            self.draw_embedded_child(canvas, pane, ctx)?;
         }
 
         // 5. GPU Mode Card (Home)
@@ -3135,10 +3950,12 @@ impl NativeView for DashboardView {
         }
 
         canvas.pop_clip();
-        let mut scroll_state = self.scroll;
-        scroll_state.viewport_height = layout.scroll_viewport.height;
-        scroll_state.content_height = layout.content_height;
-        draw_scrollbar_if_needed(canvas, layout.scroll_viewport, scroll_state, ctx)?;
+        if layout.embedded_pane.is_none() {
+            let mut scroll_state = self.scroll;
+            scroll_state.viewport_height = layout.scroll_viewport.height;
+            scroll_state.content_height = layout.content_height;
+            draw_scrollbar_if_needed(canvas, layout.scroll_viewport, scroll_state, ctx)?;
+        }
 
         // Dropdown Popups
         if let Some((key, progress, _)) = self
@@ -3182,11 +3999,280 @@ impl NativeView for DashboardView {
         Ok(())
     }
 
+    fn embedded_bounds(pane: DipRect) -> DipRect {
+        DipRect::new(0.0, 0.0, pane.width, pane.height)
+    }
+
+    fn translate_to_pane(pt: DipPoint, pane: DipRect) -> DipPoint {
+        DipPoint::new(pt.x - pane.x, pt.y - pane.y)
+    }
+
+    fn dispatch_hw_mouse_move(
+        &self,
+        local_pt: DipPoint,
+        bounds: DipRect,
+        ctx: &ViewContext,
+    ) -> bool {
+        let hw_ctx = self.embedded_hw_ctx(ctx);
+        match self.active_tab {
+            DashboardRailTab::Scenario => self
+                .tuning
+                .borrow_mut()
+                .handle_pointer_move(local_pt, bounds, &hw_ctx),
+            DashboardRailTab::Lighting => self
+                .keyboard
+                .borrow_mut()
+                .handle_pointer_move(local_pt, bounds, &hw_ctx),
+            DashboardRailTab::Monitoring if self.monitoring_overlay_studio => self
+                .metrics
+                .borrow_mut()
+                .handle_pointer_move(local_pt, bounds, &hw_ctx),
+            DashboardRailTab::Games => self
+                .games
+                .borrow_mut()
+                .handle_pointer_move(local_pt, bounds, &hw_ctx),
+            DashboardRailTab::Settings => {
+                let surface = Self::settings_surface_for_sub_tab(self.settings_sub_tab);
+                let pane = DipRect::new(0.0, 0.0, bounds.width, bounds.height);
+                let sub_ctx = self.embedded_settings_ctx(ctx, surface, pane);
+                match self.settings_sub_tab {
+                    SettingsSubTab::General => self
+                        .settings_view
+                        .borrow_mut()
+                        .handle_pointer_move(local_pt, &sub_ctx),
+                    SettingsSubTab::Personalization => self
+                        .personalization_view
+                        .borrow_mut()
+                        .handle_pointer_move(local_pt, &sub_ctx),
+                    SettingsSubTab::Hotkeys => self
+                        .hotkeys_view
+                        .borrow_mut()
+                        .handle_pointer_move(local_pt, &sub_ctx),
+                    SettingsSubTab::Diagnostics => self
+                        .diagnostics_view
+                        .borrow_mut()
+                        .handle_pointer_move(local_pt, &sub_ctx),
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn dispatch_hw_mouse_down(
+        &self,
+        local_pt: DipPoint,
+        bounds: DipRect,
+        button: MouseButton,
+        ctx: &ViewContext,
+    ) -> Vec<ViewAction> {
+        let hw_ctx = self.embedded_hw_ctx(ctx);
+        match self.active_tab {
+            DashboardRailTab::Scenario => {
+                let _ = self
+                    .tuning
+                    .borrow_mut()
+                    .handle_pointer_down(local_pt, button, bounds, &hw_ctx);
+                self.drain_active_hw_actions()
+            }
+            DashboardRailTab::Lighting => {
+                let _ = self
+                    .keyboard
+                    .borrow_mut()
+                    .handle_pointer_down(local_pt, button, bounds, &hw_ctx);
+                self.drain_active_hw_actions()
+            }
+            DashboardRailTab::Monitoring if self.monitoring_overlay_studio => {
+                let _ = self
+                    .metrics
+                    .borrow_mut()
+                    .handle_pointer_down(local_pt, button, bounds, &hw_ctx);
+                self.drain_active_hw_actions()
+            }
+            DashboardRailTab::Games => {
+                let _ = self
+                    .games
+                    .borrow_mut()
+                    .handle_pointer_down(local_pt, button, bounds, &hw_ctx);
+                self.drain_active_hw_actions()
+            }
+            DashboardRailTab::Settings => {
+                let surface = Self::settings_surface_for_sub_tab(self.settings_sub_tab);
+                let pane = DipRect::new(0.0, 0.0, bounds.width, bounds.height);
+                let sub_ctx = self.embedded_settings_ctx(ctx, surface, pane);
+                match self.settings_sub_tab {
+                    SettingsSubTab::General => self
+                        .settings_view
+                        .borrow_mut()
+                        .handle_pointer_down(local_pt, button, &sub_ctx),
+                    SettingsSubTab::Personalization => self
+                        .personalization_view
+                        .borrow_mut()
+                        .handle_pointer_down(local_pt, button, &sub_ctx),
+                    SettingsSubTab::Hotkeys => self
+                        .hotkeys_view
+                        .borrow_mut()
+                        .handle_pointer_down(local_pt, button, &sub_ctx),
+                    SettingsSubTab::Diagnostics => self
+                        .diagnostics_view
+                        .borrow_mut()
+                        .handle_pointer_down(local_pt, button, &sub_ctx),
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn dispatch_hw_mouse_up(
+        &mut self,
+        local_pt: DipPoint,
+        bounds: DipRect,
+        button: MouseButton,
+        ctx: &ViewContext,
+    ) -> Vec<ViewAction> {
+        let hw_ctx = self.embedded_hw_ctx(ctx);
+        match self.active_tab {
+            DashboardRailTab::Scenario => {
+                let _ = self
+                    .tuning
+                    .borrow_mut()
+                    .handle_pointer_up(local_pt, button, bounds, &hw_ctx);
+                self.drain_active_hw_actions()
+            }
+            DashboardRailTab::Lighting => {
+                let _ = self
+                    .keyboard
+                    .borrow_mut()
+                    .handle_pointer_up(local_pt, button, bounds, &hw_ctx);
+                self.drain_active_hw_actions()
+            }
+            DashboardRailTab::Monitoring if self.monitoring_overlay_studio => {
+                let _ = self
+                    .metrics
+                    .borrow_mut()
+                    .handle_pointer_up(local_pt, button, bounds, &hw_ctx);
+                self.drain_active_hw_actions()
+            }
+            DashboardRailTab::Games => {
+                let _ = self
+                    .games
+                    .borrow_mut()
+                    .handle_pointer_up(local_pt, button, bounds, &hw_ctx);
+                self.drain_active_hw_actions()
+            }
+            DashboardRailTab::Settings => {
+                let surface = Self::settings_surface_for_sub_tab(self.settings_sub_tab);
+                let pane = DipRect::new(0.0, 0.0, bounds.width, bounds.height);
+                let sub_ctx = self.embedded_settings_ctx(ctx, surface, pane);
+                let actions = match self.settings_sub_tab {
+                    SettingsSubTab::General => self
+                        .settings_view
+                        .borrow_mut()
+                        .handle_pointer_up(local_pt, button, &sub_ctx),
+                    SettingsSubTab::Personalization => self
+                        .personalization_view
+                        .borrow_mut()
+                        .handle_pointer_up(local_pt, button, &sub_ctx),
+                    SettingsSubTab::Hotkeys => self
+                        .hotkeys_view
+                        .borrow_mut()
+                        .handle_pointer_up(local_pt, button, &sub_ctx),
+                    SettingsSubTab::Diagnostics => self
+                        .diagnostics_view
+                        .borrow_mut()
+                        .handle_pointer_up(local_pt, button, &sub_ctx),
+                };
+                for act in &actions {
+                    if let ViewAction::SelectSettingsSubTab(sub) = act {
+                        self.set_settings_sub_tab(*sub);
+                    }
+                }
+                actions
+            }
+            _ => Vec::new(),
+        }
+    }
+
     fn set_motion_allowed(&mut self, allowed: bool) {
         self.motion.set_animations_allowed(allowed);
         self.odometer.set_animations_allowed(allowed);
         if !allowed {
             self.battery_meter.clear(&mut self.motion);
+        }
+        self.tuning.borrow_mut().set_motion_allowed(allowed);
+        self.keyboard.borrow_mut().set_motion_allowed(allowed);
+        self.games.borrow_mut().set_motion_allowed(allowed);
+        self.metrics.borrow_mut().set_motion_allowed(allowed);
+    }
+
+    fn cursor_override(&self, pt: DipPoint, ctx: &ViewContext) -> Option<CursorKind> {
+        if self.has_open_popup() || self.dragging_slider.is_some() {
+            return None;
+        }
+        let (_, layout) = self.compute_layout(ctx, ctx.max_work_height_dip);
+        let pane = layout.embedded_pane.filter(|p| p.contains(pt))?;
+        let local_pt = Self::translate_to_pane(pt, pane);
+        let bounds = Self::embedded_bounds(pane);
+        let hw_ctx = self.embedded_hw_ctx(ctx);
+        match self.active_tab {
+            DashboardRailTab::Scenario => {
+                let tw = self.tuning.borrow();
+                if tw.wants_text_cursor(local_pt, bounds, &hw_ctx) {
+                    Some(CursorKind::IBeam)
+                } else {
+                    tw.cursor_hint(local_pt, bounds, &hw_ctx)
+                }
+            }
+            DashboardRailTab::Lighting => {
+                let kb = self.keyboard.borrow();
+                if kb.wants_text_cursor(local_pt, bounds, &hw_ctx) {
+                    Some(CursorKind::IBeam)
+                } else {
+                    kb.cursor_hint(local_pt, bounds, &hw_ctx)
+                }
+            }
+            DashboardRailTab::Monitoring if self.monitoring_overlay_studio => {
+                let mv = self.metrics.borrow();
+                if mv.wants_text_cursor(local_pt, bounds, &hw_ctx) {
+                    Some(CursorKind::IBeam)
+                } else {
+                    mv.cursor_hint(local_pt, bounds, &hw_ctx)
+                }
+            }
+            DashboardRailTab::Games => {
+                let gv = self.games.borrow();
+                if gv.wants_text_cursor(local_pt, bounds, &hw_ctx) {
+                    Some(CursorKind::IBeam)
+                } else {
+                    gv.cursor_hint(local_pt, bounds, &hw_ctx)
+                }
+            }
+            DashboardRailTab::Settings => {
+                self.sync_embedded_settings_width(pane);
+                let surface = Self::settings_surface_for_sub_tab(self.settings_sub_tab);
+                let sub_ctx = self.embedded_settings_ctx(ctx, surface, pane);
+                let child_frame = match self.settings_sub_tab {
+                    SettingsSubTab::General => self
+                        .settings_view
+                        .borrow()
+                        .build_frame(&sub_ctx, pane.height),
+                    SettingsSubTab::Personalization => self
+                        .personalization_view
+                        .borrow()
+                        .build_frame(&sub_ctx, pane.height),
+                    SettingsSubTab::Hotkeys => self
+                        .hotkeys_view
+                        .borrow()
+                        .build_frame(&sub_ctx, pane.height),
+                    SettingsSubTab::Diagnostics => self
+                        .diagnostics_view
+                        .borrow()
+                        .build_frame(&sub_ctx, pane.height),
+                };
+                child_frame
+                    .hit_control(local_pt)
+                    .map(|c| cursor_for_control(c.kind, c.is_enabled))
+            }
+            _ => None,
         }
     }
 
@@ -3201,6 +4287,7 @@ impl NativeView for DashboardView {
     fn cancel_pointer(&mut self) {
         self.hovered_id = None;
         self.pressed_id = None;
+        self.embedded_pointer_captured = false;
         if self.dragging_slider.take().is_some() {
             self.cpu_boost_slider.cancel_drag();
             self.gpu_boost_slider.cancel_drag();
@@ -3208,6 +4295,14 @@ impl NativeView for DashboardView {
         self.refresh_dropdown_open = false;
         self.display_dropdown_open = false;
         self.popup = DropdownPopupState::default();
+        self.tuning.borrow_mut().cancel_pointer();
+        self.keyboard.borrow_mut().cancel_pointer();
+        self.games.borrow_mut().cancel_pointer();
+        self.metrics.borrow_mut().cancel_pointer();
+        self.settings_view.borrow_mut().cancel_pointer();
+        self.personalization_view.borrow_mut().cancel_pointer();
+        self.hotkeys_view.borrow_mut().cancel_pointer();
+        self.diagnostics_view.borrow_mut().cancel_pointer();
     }
 
     fn on_hidden(&mut self) -> Vec<ViewAction> {
@@ -3215,7 +4310,19 @@ impl NativeView for DashboardView {
         self.motion.clear_all();
         self.odometer.clear();
         self.battery_meter = BatteryMeterState::new(0x1090);
+        self.keyboard.borrow_mut().on_hidden();
+        self.games.borrow_mut().on_hidden();
+        self.tuning.borrow_mut().on_hidden();
+        self.metrics.borrow_mut().on_hidden();
         Vec::new()
+    }
+
+    fn on_focus_lost(&mut self) -> Vec<ViewAction> {
+        let mut actions = self.settings_view.borrow_mut().on_focus_lost();
+        actions.extend(self.personalization_view.borrow_mut().on_focus_lost());
+        actions.extend(self.hotkeys_view.borrow_mut().on_focus_lost());
+        actions.extend(self.diagnostics_view.borrow_mut().on_focus_lost());
+        actions
     }
 
     fn handle_pointer_move(&mut self, pt: DipPoint, ctx: &ViewContext) -> bool {
@@ -3232,7 +4339,10 @@ impl NativeView for DashboardView {
             }
             return true;
         }
-        if self.has_open_popup() {
+        if self.refresh_dropdown_open
+            || self.display_dropdown_open
+            || self.popup.open_key().is_some()
+        {
             let (window_size, layout) = self.compute_layout(ctx, ctx.max_work_height_dip);
             let hovered = if self.refresh_dropdown_open {
                 self.refresh_popup(&layout, window_size).hit(pt)
@@ -3247,6 +4357,20 @@ impl NativeView for DashboardView {
             let changed = self.popup.hovered_index != hovered;
             self.popup.hovered_index = hovered;
             return changed;
+        }
+        let (_, layout) = self.compute_layout(ctx, ctx.max_work_height_dip);
+        if let Some(pane) = layout.embedded_pane
+            && (pane.contains(pt) || self.embedded_pointer_captured)
+        {
+            self.hovered_id = None;
+            if self.active_tab == DashboardRailTab::Settings {
+                self.sync_embedded_settings_width(pane);
+            }
+            return self.dispatch_hw_mouse_move(
+                Self::translate_to_pane(pt, pane),
+                Self::embedded_bounds(pane),
+                ctx,
+            );
         }
         let frame = self.build_frame(ctx, ctx.max_work_height_dip);
         let next = frame
@@ -3288,6 +4412,25 @@ impl NativeView for DashboardView {
         ctx: &ViewContext,
     ) -> Vec<ViewAction> {
         self.sync_motion_allowed(ctx);
+        let (_, layout) = self.compute_layout(ctx, ctx.max_work_height_dip);
+        if let Some(pane) = layout.embedded_pane
+            && pane.contains(pt)
+            && !self.refresh_dropdown_open
+            && !self.display_dropdown_open
+        {
+            if button == MouseButton::Left {
+                self.embedded_pointer_captured = true;
+            }
+            if self.active_tab == DashboardRailTab::Settings {
+                self.sync_embedded_settings_width(pane);
+            }
+            return self.dispatch_hw_mouse_down(
+                Self::translate_to_pane(pt, pane),
+                Self::embedded_bounds(pane),
+                button,
+                ctx,
+            );
+        }
         if button != MouseButton::Left {
             return Vec::new();
         }
@@ -3298,7 +4441,6 @@ impl NativeView for DashboardView {
             .map(|c| c.automation_id.clone());
         if let Some(ref id) = hit_id {
             if id == FAN_CPU_SLIDER_ID || id == FAN_GPU_SLIDER_ID {
-                let (_, layout) = self.compute_layout(ctx, ctx.max_work_height_dip);
                 if let Some(track) = self.slider_rect_for_id(id, &layout) {
                     let is_gpu = id == FAN_GPU_SLIDER_ID;
                     let now = Instant::now();
@@ -3349,6 +4491,24 @@ impl NativeView for DashboardView {
                 return self.commit_fan_sliders_action();
             }
             return Vec::new();
+        }
+        let (_, layout) = self.compute_layout(ctx, ctx.max_work_height_dip);
+        let was_captured = std::mem::take(&mut self.embedded_pointer_captured);
+        if (was_captured || self.pressed_id.is_none())
+            && let Some(pane) = layout.embedded_pane
+            && (was_captured || pane.contains(pt))
+            && !self.refresh_dropdown_open
+            && !self.display_dropdown_open
+        {
+            if self.active_tab == DashboardRailTab::Settings {
+                self.sync_embedded_settings_width(pane);
+            }
+            return self.dispatch_hw_mouse_up(
+                Self::translate_to_pane(pt, pane),
+                Self::embedded_bounds(pane),
+                button,
+                ctx,
+            );
         }
 
         let pressed = self.pressed_id.take();
@@ -3440,13 +4600,36 @@ impl NativeView for DashboardView {
         if id == TOPBAR_MINIMIZE_ID {
             return vec![ViewAction::MinimizeWindow(WindowSurfaceId::Dashboard)];
         }
-        if id == RAIL_ITEM_HOME {
-            self.set_active_tab(DashboardRailTab::Home);
+        for (rail_id, _, tab) in Self::rail_defs() {
+            if id == rail_id {
+                self.set_active_tab(tab);
+                return vec![ViewAction::SelectDashboardTab(tab)];
+            }
+        }
+        if id == ids::NAV_TUNING {
+            self.set_active_tab(DashboardRailTab::Scenario);
+            return vec![ViewAction::SelectDashboardTab(DashboardRailTab::Scenario)];
+        }
+        if id == MONITOR_TAB_TELEMETRY_ID {
+            self.monitoring_overlay_studio = false;
             return Vec::new();
         }
-        if id == RAIL_ITEM_SCENARIO {
-            self.set_active_tab(DashboardRailTab::Scenario);
-            return Vec::new();
+        if id == MONITOR_TAB_OVERLAY_ID {
+            self.monitoring_overlay_studio = true;
+            return vec![ViewAction::SelectDashboardTab(DashboardRailTab::Monitoring)];
+        }
+        if id == MONITOR_OVERLAY_TOGGLE_ID {
+            let next = !self.metrics.borrow().overlay_enabled;
+            self.metrics.borrow_mut().overlay_enabled = next;
+            return vec![ViewAction::Hw(
+                crate::views_hw::HwViewAction::SetOverlayEnabled(next),
+            )];
+        }
+        for (sub, sub_id) in Self::settings_sub_tab_defs() {
+            if id == sub_id {
+                self.set_settings_sub_tab(sub);
+                return vec![ViewAction::SelectSettingsSubTab(sub)];
+            }
         }
         if id == FAN_MODE_AUTO_ID {
             return vec![ViewAction::SetFanControlMode(FanControlMode::Auto)];
@@ -3473,11 +4656,6 @@ impl NativeView for DashboardView {
         for tile in DASHBOARD_GPU_TILE_ORDER {
             if id == Self::gpu_automation_id(tile) {
                 return vec![ViewAction::SetGpuMuxMode(tile)];
-            }
-        }
-        for (surface, _) in DASHBOARD_NAV_GRID {
-            if id == Self::nav_automation_id(surface) {
-                return vec![ViewAction::OpenWindow(surface)];
             }
         }
         Vec::new()
@@ -3510,12 +4688,205 @@ impl NativeView for DashboardView {
                 .dismiss(&mut self.motion, DASHBOARD_POPUP_NODE_BASE, Instant::now());
             return true;
         }
+        let (_, layout) = self.compute_layout(ctx, ctx.max_work_height_dip);
+        if let Some(pane) = layout.embedded_pane
+            && pane.contains(pt)
+        {
+            let local_pt = Self::translate_to_pane(pt, pane);
+            let bounds = Self::embedded_bounds(pane);
+            let hw_ctx = self.embedded_hw_ctx(ctx);
+            return match self.active_tab {
+                DashboardRailTab::Scenario => self.tuning.borrow_mut().handle_mouse_wheel(
+                    local_pt,
+                    delta_notches,
+                    bounds,
+                    &hw_ctx,
+                ),
+                DashboardRailTab::Lighting => self.keyboard.borrow_mut().handle_mouse_wheel(
+                    local_pt,
+                    delta_notches,
+                    bounds,
+                    &hw_ctx,
+                ),
+                DashboardRailTab::Monitoring if self.monitoring_overlay_studio => self
+                    .metrics
+                    .borrow_mut()
+                    .handle_mouse_wheel(local_pt, delta_notches, bounds, &hw_ctx),
+                DashboardRailTab::Games => self.games.borrow_mut().handle_mouse_wheel(
+                    local_pt,
+                    delta_notches,
+                    bounds,
+                    &hw_ctx,
+                ),
+                DashboardRailTab::Settings => {
+                    self.sync_embedded_settings_width(pane);
+                    let surface = Self::settings_surface_for_sub_tab(self.settings_sub_tab);
+                    let sub_ctx = self.embedded_settings_ctx(ctx, surface, pane);
+                    match self.settings_sub_tab {
+                        SettingsSubTab::General => self
+                            .settings_view
+                            .borrow_mut()
+                            .handle_mouse_wheel(local_pt, delta_notches, &sub_ctx),
+                        SettingsSubTab::Personalization => self
+                            .personalization_view
+                            .borrow_mut()
+                            .handle_mouse_wheel(local_pt, delta_notches, &sub_ctx),
+                        SettingsSubTab::Hotkeys => self
+                            .hotkeys_view
+                            .borrow_mut()
+                            .handle_mouse_wheel(local_pt, delta_notches, &sub_ctx),
+                        SettingsSubTab::Diagnostics => self
+                            .diagnostics_view
+                            .borrow_mut()
+                            .handle_mouse_wheel(local_pt, delta_notches, &sub_ctx),
+                    }
+                }
+                _ => false,
+            };
+        }
         let frame = self.build_frame(ctx, ctx.max_work_height_dip);
         frame.scroll_by_wheel(&mut self.scroll, pt, delta_notches)
     }
 
-    fn handle_key_down(&mut self, _key: u16, _ctx: &ViewContext) -> Vec<ViewAction> {
-        Vec::new()
+    fn handle_key_down(&mut self, key: u16, ctx: &ViewContext) -> Vec<ViewAction> {
+        let (_, layout) = self.compute_layout(ctx, ctx.max_work_height_dip);
+        let Some(pane) = layout.embedded_pane else {
+            return Vec::new();
+        };
+        let hw_ctx = self.embedded_hw_ctx(ctx);
+        match self.active_tab {
+            DashboardRailTab::Scenario => {
+                let _ = self.tuning.borrow_mut().handle_key_down(key, &hw_ctx);
+                self.drain_active_hw_actions()
+            }
+            DashboardRailTab::Lighting => {
+                let _ = self.keyboard.borrow_mut().handle_key_down(key, &hw_ctx);
+                self.drain_active_hw_actions()
+            }
+            DashboardRailTab::Monitoring if self.monitoring_overlay_studio => {
+                let _ = self.metrics.borrow_mut().handle_key_down(key, &hw_ctx);
+                self.drain_active_hw_actions()
+            }
+            DashboardRailTab::Games => {
+                let _ = self.games.borrow_mut().handle_key_down(key, &hw_ctx);
+                self.drain_active_hw_actions()
+            }
+            DashboardRailTab::Settings => {
+                self.sync_embedded_settings_width(pane);
+                let surface = Self::settings_surface_for_sub_tab(self.settings_sub_tab);
+                let sub_ctx = self.embedded_settings_ctx(ctx, surface, pane);
+                match self.settings_sub_tab {
+                    SettingsSubTab::General => self
+                        .settings_view
+                        .borrow_mut()
+                        .handle_key_down(key, &sub_ctx),
+                    SettingsSubTab::Personalization => self
+                        .personalization_view
+                        .borrow_mut()
+                        .handle_key_down(key, &sub_ctx),
+                    SettingsSubTab::Hotkeys => self
+                        .hotkeys_view
+                        .borrow_mut()
+                        .handle_key_down(key, &sub_ctx),
+                    SettingsSubTab::Diagnostics => self
+                        .diagnostics_view
+                        .borrow_mut()
+                        .handle_key_down(key, &sub_ctx),
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn handle_text_char(&mut self, ch: char, ctx: &ViewContext) -> Vec<ViewAction> {
+        let (_, layout) = self.compute_layout(ctx, ctx.max_work_height_dip);
+        let Some(pane) = layout.embedded_pane else {
+            return Vec::new();
+        };
+        match self.active_tab {
+            DashboardRailTab::Scenario => {
+                let _ = self.tuning.borrow_mut().handle_char(ch);
+                self.drain_active_hw_actions()
+            }
+            DashboardRailTab::Lighting => {
+                let _ = self.keyboard.borrow_mut().handle_char(ch);
+                self.drain_active_hw_actions()
+            }
+            DashboardRailTab::Monitoring if self.monitoring_overlay_studio => {
+                let _ = self.metrics.borrow_mut().handle_char(ch);
+                self.drain_active_hw_actions()
+            }
+            DashboardRailTab::Games => {
+                let _ = self.games.borrow_mut().handle_char(ch);
+                self.drain_active_hw_actions()
+            }
+            DashboardRailTab::Settings => {
+                self.sync_embedded_settings_width(pane);
+                let surface = Self::settings_surface_for_sub_tab(self.settings_sub_tab);
+                let sub_ctx = self.embedded_settings_ctx(ctx, surface, pane);
+                match self.settings_sub_tab {
+                    SettingsSubTab::General => self
+                        .settings_view
+                        .borrow_mut()
+                        .handle_text_char(ch, &sub_ctx),
+                    SettingsSubTab::Personalization => self
+                        .personalization_view
+                        .borrow_mut()
+                        .handle_text_char(ch, &sub_ctx),
+                    SettingsSubTab::Hotkeys => self
+                        .hotkeys_view
+                        .borrow_mut()
+                        .handle_text_char(ch, &sub_ctx),
+                    SettingsSubTab::Diagnostics => self
+                        .diagnostics_view
+                        .borrow_mut()
+                        .handle_text_char(ch, &sub_ctx),
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn handle_ime_composition(
+        &mut self,
+        text: &str,
+        committed: bool,
+        ctx: &ViewContext,
+    ) -> Vec<ViewAction> {
+        let (_, layout) = self.compute_layout(ctx, ctx.max_work_height_dip);
+        let Some(pane) = layout.embedded_pane else {
+            return Vec::new();
+        };
+        match self.active_tab {
+            DashboardRailTab::Settings => {
+                self.sync_embedded_settings_width(pane);
+                let surface = Self::settings_surface_for_sub_tab(self.settings_sub_tab);
+                let sub_ctx = self.embedded_settings_ctx(ctx, surface, pane);
+                match self.settings_sub_tab {
+                    SettingsSubTab::General => self
+                        .settings_view
+                        .borrow_mut()
+                        .handle_ime_composition(text, committed, &sub_ctx),
+                    SettingsSubTab::Personalization => self
+                        .personalization_view
+                        .borrow_mut()
+                        .handle_ime_composition(text, committed, &sub_ctx),
+                    SettingsSubTab::Hotkeys => self
+                        .hotkeys_view
+                        .borrow_mut()
+                        .handle_ime_composition(text, committed, &sub_ctx),
+                    SettingsSubTab::Diagnostics => self
+                        .diagnostics_view
+                        .borrow_mut()
+                        .handle_ime_composition(text, committed, &sub_ctx),
+                }
+            }
+            _ if committed => text
+                .chars()
+                .flat_map(|ch| self.handle_text_char(ch, ctx))
+                .collect(),
+            _ => Vec::new(),
+        }
     }
 
     fn poll_pending(&mut self, now: Instant) -> Vec<ViewAction> {
@@ -3523,12 +4894,21 @@ impl NativeView for DashboardView {
         let _ = self.odometer.tick(now);
         self.popup
             .clear_settled(&self.motion, DASHBOARD_POPUP_NODE_BASE);
-        Vec::new()
+        let _ = self.tuning.borrow_mut().poll_motion(now);
+        let _ = self.keyboard.borrow_mut().poll_motion(now);
+        let _ = self.games.borrow_mut().poll_motion(now);
+        let _ = self.metrics.borrow_mut().poll_motion(now);
+        let mut out = self.drain_active_hw_actions();
+        out.extend(self.settings_view.borrow_mut().poll_pending(now));
+        out.extend(self.personalization_view.borrow_mut().poll_pending(now));
+        out.extend(self.hotkeys_view.borrow_mut().poll_pending(now));
+        out.extend(self.diagnostics_view.borrow_mut().poll_pending(now));
+        out
     }
 
     fn next_deadline(&self) -> Option<Instant> {
         let now = Instant::now();
-        match (
+        let mut earliest = match (
             self.motion.next_deadline(now),
             self.odometer.next_deadline(now),
         ) {
@@ -3536,7 +4916,30 @@ impl NativeView for DashboardView {
             (Some(a), None) => Some(a),
             (None, Some(b)) => Some(b),
             (None, None) => None,
+        };
+        let child_dl = match self.active_tab {
+            DashboardRailTab::Scenario => self.tuning.borrow().next_deadline(),
+            DashboardRailTab::Lighting => self.keyboard.borrow().next_deadline(),
+            DashboardRailTab::Monitoring if self.monitoring_overlay_studio => {
+                self.metrics.borrow().next_deadline()
+            }
+            DashboardRailTab::Games => self.games.borrow().next_deadline(),
+            DashboardRailTab::Settings => match self.settings_sub_tab {
+                SettingsSubTab::General => self.settings_view.borrow().next_deadline(),
+                SettingsSubTab::Personalization => {
+                    self.personalization_view.borrow().next_deadline()
+                }
+                SettingsSubTab::Hotkeys => self.hotkeys_view.borrow().next_deadline(),
+                SettingsSubTab::Diagnostics => self.diagnostics_view.borrow().next_deadline(),
+            },
+            _ => None,
+        };
+        if let (Some(a), Some(b)) = (earliest, child_dl) {
+            earliest = Some(a.min(b));
+        } else if earliest.is_none() {
+            earliest = child_dl;
         }
+        earliest
     }
 }
 
@@ -3564,12 +4967,12 @@ mod tests {
             ..Default::default()
         });
         let frame = view.build_frame(&ctx, 900.0);
-        assert_eq!(ctx.spec.width_dip, 1080);
-        assert_eq!(ctx.spec.height_dip, Some(680));
+        assert_eq!(ctx.spec.width_dip, 1120);
+        assert_eq!(ctx.spec.height_dip, Some(700));
         assert!(ctx.spec.show_in_taskbar);
         assert_eq!(ctx.spec.automation_id, "Dashboard.Window");
-        assert_eq!(frame.window_size.width, 1080.0);
-        assert_eq!(frame.window_size.height, 680.0);
+        assert_eq!(frame.window_size.width, 1120.0);
+        assert_eq!(frame.window_size.height, 700.0);
 
         for expected in [
             ids::MODE_ECO,
@@ -3627,21 +5030,24 @@ mod tests {
             vec![ViewAction::SetFanControlMode(FanControlMode::Max)]
         );
 
+        // In single-window PredatorSense 5.0+, rail/nav clicks switch tabs in-place without popups.
         let tuning = frame.find_control(ids::NAV_TUNING).unwrap().rect;
         let tp = DipPoint::new(tuning.center_x(), tuning.center_y());
         let _ = view.handle_pointer_down(tp, MouseButton::Left, &ctx);
         assert_eq!(
             view.handle_pointer_up(tp, MouseButton::Left, &ctx),
-            vec![ViewAction::OpenWindow(WindowSurfaceId::ModeSettings)]
+            vec![ViewAction::SelectDashboardTab(DashboardRailTab::Scenario)]
         );
+        assert_eq!(view.active_tab(), DashboardRailTab::Scenario);
 
         let settings = frame.find_control(ids::NAV_SETTINGS).unwrap().rect;
         let sp = DipPoint::new(settings.center_x(), settings.center_y());
         let _ = view.handle_pointer_down(sp, MouseButton::Left, &ctx);
         assert_eq!(
             view.handle_pointer_up(sp, MouseButton::Left, &ctx),
-            vec![ViewAction::OpenWindow(WindowSurfaceId::Settings)]
+            vec![ViewAction::SelectDashboardTab(DashboardRailTab::Settings)]
         );
+        assert_eq!(view.active_tab(), DashboardRailTab::Settings);
 
         let min_btn = frame.find_control(TOPBAR_MINIMIZE_ID).unwrap().rect;
         let mp = DipPoint::new(min_btn.center_x(), min_btn.center_y());
@@ -3701,19 +5107,73 @@ mod tests {
             vec![ViewAction::SetFanBoostPercent { cpu: 100, gpu: 60 }]
         );
 
-        // Switching to Scenario rail tab shows Scenario controls and keeps Tuning shortcut.
+        // Switching to Scenario rail tab switches in-place with embedded TuningWorkspace.
         let scenario = frame.find_control(RAIL_ITEM_SCENARIO).unwrap().rect;
         let sp = DipPoint::new(scenario.center_x(), scenario.center_y());
         let _ = view.handle_pointer_down(sp, MouseButton::Left, &ctx);
-        assert!(
-            view.handle_pointer_up(sp, MouseButton::Left, &ctx)
-                .is_empty()
+        assert_eq!(
+            view.handle_pointer_up(sp, MouseButton::Left, &ctx),
+            vec![ViewAction::SelectDashboardTab(DashboardRailTab::Scenario)]
         );
         assert_eq!(view.active_tab(), DashboardRailTab::Scenario);
+        let (_, scenario_layout) = view.compute_layout(&ctx, 900.0);
+        assert!(scenario_layout.embedded_pane.is_some());
+        assert!(view.tuning.borrow().embedded);
+    }
 
-        let scenario_frame = view.build_frame(&ctx, 900.0);
-        assert!(scenario_frame.find_control(ids::NAV_TUNING).is_some());
-        assert!(scenario_frame.find_control(FAN_GPU_SLIDER_ID).is_some());
+    #[test]
+    fn all_six_rail_tabs_and_monitoring_history_operate_in_place() {
+        let ctx = ViewContext::new(
+            WindowSurfaceId::Dashboard,
+            ThemeTokens::default(),
+            Locale::EnUs,
+        );
+        let mut view = DashboardView::new(DashboardSnapshot {
+            cpu_temp_c: Some(61.0),
+            cpu_power_watts: Some(28.5),
+            gpu_temp_c: Some(54.0),
+            gpu_power_watts: Some(42.0),
+            ram_used_gb: Some(9.4),
+            ram_total_gb: Some(16.0),
+            ram_percent: Some(59),
+            ..Default::default()
+        });
+        assert_eq!(view.monitoring_history_len(), 1);
+
+        let frame = view.build_frame(&ctx, 900.0);
+        for (id, expected_tab) in [
+            (RAIL_ITEM_SCENARIO, DashboardRailTab::Scenario),
+            (ids::NAV_LIGHTING, DashboardRailTab::Lighting),
+            (ids::NAV_OVERLAY, DashboardRailTab::Monitoring),
+            (ids::NAV_GAMES, DashboardRailTab::Games),
+            (ids::NAV_SETTINGS, DashboardRailTab::Settings),
+            (RAIL_ITEM_HOME, DashboardRailTab::Home),
+        ] {
+            let rect = frame.find_control(id).unwrap().rect;
+            let pt = DipPoint::new(rect.center_x(), rect.center_y());
+            let _ = view.handle_pointer_down(pt, MouseButton::Left, &ctx);
+            assert_eq!(
+                view.handle_pointer_up(pt, MouseButton::Left, &ctx),
+                vec![ViewAction::SelectDashboardTab(expected_tab)]
+            );
+            assert_eq!(view.active_tab(), expected_tab);
+        }
+
+        // Switching to Monitoring + toggling Overlay works without floating popups.
+        view.set_active_tab(DashboardRailTab::Monitoring);
+        let mon_frame = view.build_frame(&ctx, 900.0);
+        let sw_rect = mon_frame
+            .find_control(MONITOR_OVERLAY_TOGGLE_ID)
+            .unwrap()
+            .rect;
+        let sw_pt = DipPoint::new(sw_rect.center_x(), sw_rect.center_y());
+        let _ = view.handle_pointer_down(sw_pt, MouseButton::Left, &ctx);
+        assert_eq!(
+            view.handle_pointer_up(sw_pt, MouseButton::Left, &ctx),
+            vec![ViewAction::Hw(
+                crate::views_hw::HwViewAction::SetOverlayEnabled(true)
+            )]
+        );
     }
 
     #[test]

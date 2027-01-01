@@ -66,11 +66,16 @@ struct Layout {
     settings: DipRect,
 }
 impl Layout {
-    fn new(bounds: DipRect) -> Self {
+    fn new(bounds: DipRect, embedded: bool) -> Self {
         let pad = SpacingTokens::CARD_PADDING;
         let toggle_card = standard_content_rect(
             bounds,
-            bounds.y + SpacingTokens::TITLE_BAR_HEIGHT + 8.0,
+            bounds.y
+                + if embedded {
+                    6.0
+                } else {
+                    SpacingTokens::TITLE_BAR_HEIGHT + 8.0
+                },
             48.0,
         );
         let master = DipRect::new(
@@ -100,6 +105,7 @@ impl Layout {
 /// View state for `Overlay.Window` (`MetricsWindow`).
 pub struct MetricsView {
     pub title_bar: WindowTitleBar,
+    pub embedded: bool,
     pub hud_flags: OverlayHudFlags,
     pub overlay_enabled: bool,
     pub active_tab: MetricsTab,
@@ -155,6 +161,7 @@ impl MetricsView {
         settings.slots.clone_from(&slots);
         Self {
             title_bar,
+            embedded: false,
             hud_flags: OverlayHudFlags::default(),
             overlay_enabled: false,
             active_tab: MetricsTab::Unified,
@@ -170,7 +177,7 @@ impl MetricsView {
     }
 
     fn layout(&self, bounds: DipRect) -> Layout {
-        Layout::new(bounds)
+        Layout::new(bounds, self.embedded)
     }
 
     fn hit(&self, pt: DipPoint, bounds: DipRect) -> Option<Target> {
@@ -375,7 +382,10 @@ impl HwViewSurface for MetricsView {
 
     fn next_deadline(&self) -> Option<Instant> {
         let now = Instant::now();
-        match (self.motion.next_deadline(now), self.settings.next_deadline()) {
+        match (
+            self.motion.next_deadline(now),
+            self.settings.next_deadline(),
+        ) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
             (None, Some(b)) => Some(b),
@@ -474,20 +484,22 @@ impl HwViewSurface for MetricsView {
     ) -> Result<(), RenderError> {
         let theme = &ctx.theme;
         let loc = ctx.locale_code();
-        let bar = DipRect::new(
-            bounds.x,
-            bounds.y,
-            bounds.width,
-            SpacingTokens::TITLE_BAR_HEIGHT,
-        );
-        draw_localized_title_bar(
-            &self.title_bar,
-            canvas,
-            bar,
-            theme,
-            loc,
-            ctx.tr(StringKey::Metrics),
-        )?;
+        if !self.embedded {
+            let bar = DipRect::new(
+                bounds.x,
+                bounds.y,
+                bounds.width,
+                SpacingTokens::TITLE_BAR_HEIGHT,
+            );
+            draw_localized_title_bar(
+                &self.title_bar,
+                canvas,
+                bar,
+                theme,
+                loc,
+                ctx.tr(StringKey::Metrics),
+            )?;
+        }
 
         let layout = self.layout(bounds);
         let toggle_card = layout.toggle_card;
@@ -584,7 +596,10 @@ mod tests {
         assert!(v.handle_char('-'));
         assert!(v.handle_char('5'));
         assert!(v.handle_key_down(0x0D, &ctx));
-        assert_eq!(v.drain_actions(), [HwViewAction::SetOverlayPositionOffset { x: -5, y: 0 }]);
+        assert_eq!(
+            v.drain_actions(),
+            [HwViewAction::SetOverlayPositionOffset { x: -5, y: 0 }]
+        );
 
         // Switching to PreySense reveals the Metrics tab.
         v.settings.switch_to_custom_grid();

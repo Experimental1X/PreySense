@@ -2,6 +2,8 @@
 //! layout/paint/hit-test/UIA helpers, and lazy `NativeViewWindow` wrapper
 //! preserving zero-graphics residency in tray-only mode.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -150,6 +152,11 @@ pub enum ViewAction {
     OpenLogsFolder,
     ClearLogs,
     ToggleDiagnosticsSection(DiagnosticsSection),
+
+    // Embedded PredatorSense V5 single-window navigation & child actions
+    SelectDashboardTab(crate::views::dashboard::DashboardRailTab),
+    SelectSettingsSubTab(crate::views::dashboard::SettingsSubTab),
+    Hw(crate::views_hw::HwViewAction),
 }
 
 /// Shared rendering/localization/theme context supplied to every view.
@@ -722,6 +729,9 @@ fn cursor_for_view<V: NativeView + ?Sized>(state: &SharedViewState<V>, pt: DipPo
             CursorKind::Arrow
         };
     }
+    if let Some(cursor) = state.view.cursor_override(pt, &state.ctx) {
+        return cursor;
+    }
     state
         .last_frame
         .as_ref()
@@ -732,7 +742,7 @@ fn cursor_for_view<V: NativeView + ?Sized>(state: &SharedViewState<V>, pt: DipPo
 }
 
 /// Core retained-mode native view contract implemented by all 10 Group-1 windows.
-pub trait NativeView: Send + 'static {
+pub trait NativeView: 'static {
     fn surface_id(&self) -> WindowSurfaceId;
     fn title(&self, ctx: &ViewContext) -> String;
     fn build_frame(&self, ctx: &ViewContext, max_work_height_dip: f32) -> ViewFrame;
@@ -742,6 +752,9 @@ pub trait NativeView: Send + 'static {
         frame: &ViewFrame,
         ctx: &ViewContext,
     ) -> Result<(), RenderError>;
+    fn cursor_override(&self, _pt: DipPoint, _ctx: &ViewContext) -> Option<CursorKind> {
+        None
+    }
     fn handle_pointer_move(&mut self, _pt: DipPoint, _ctx: &ViewContext) -> bool {
         false
     }
@@ -828,7 +841,7 @@ const NATIVE_TRANSITION_NODE_ID: u64 = 0xFFFF_FFFE_0000_0001;
 
 /// Shared adapter binding a `NativeView` into `preysense_ui::window::WindowHost`.
 struct NativeViewHandler {
-    shared: Arc<Mutex<SharedViewState<dyn NativeView>>>,
+    shared: Rc<RefCell<SharedViewState<dyn NativeView>>>,
 }
 
 struct SharedViewState<V: NativeView + ?Sized> {
@@ -1096,7 +1109,7 @@ impl SharedViewState<dyn NativeView> {
 
 impl WindowEventHandler for NativeViewHandler {
     fn on_alt_key_down(&mut self, host: &mut WindowHost, vk: u16) -> bool {
-        let Ok(mut state) = self.shared.try_lock() else {
+        let Ok(mut state) = self.shared.try_borrow_mut() else {
             return false;
         };
         if !state.transition.is_exiting
@@ -1110,7 +1123,7 @@ impl WindowEventHandler for NativeViewHandler {
     }
 
     fn on_event(&mut self, host: &mut WindowHost, event: WindowEvent) {
-        let Ok(mut guard) = self.shared.lock() else {
+        let Ok(mut guard) = self.shared.try_borrow_mut() else {
             return;
         };
         let state = &mut *guard;
@@ -1279,7 +1292,7 @@ impl WindowEventHandler for NativeViewHandler {
                         false,
                         is_toast,
                     );
-                    if let Ok(mut s) = self.shared.lock() {
+                    if let Ok(mut s) = self.shared.try_borrow_mut() {
                         s.last_auto_pos = new_auto;
                     }
                 }
@@ -1397,7 +1410,7 @@ impl WindowEventHandler for NativeViewHandler {
                         false,
                         is_toast,
                     );
-                    if let Ok(mut s) = self.shared.lock() {
+                    if let Ok(mut s) = self.shared.try_borrow_mut() {
                         s.last_auto_pos = new_auto;
                     }
                 }
@@ -1531,12 +1544,12 @@ impl WindowEventHandler for NativeViewHandler {
     }
 
     fn ime_caret_rect(&self) -> Option<DipRect> {
-        let state = self.shared.lock().ok()?;
+        let state = self.shared.try_borrow().ok()?;
         state.view.ime_caret_rect(&state.ctx)
     }
 
     fn is_title_bar_drag_hit(&self, pt: DipPoint) -> bool {
-        let Ok(state) = self.shared.try_lock() else {
+        let Ok(state) = self.shared.try_borrow() else {
             return false;
         };
         if state.ctx.spec.id == WindowSurfaceId::ModeToast {
@@ -1711,7 +1724,7 @@ fn sync_uia_from_hwnd<V: NativeView + ?Sized>(host: &WindowHost, state: &SharedV
 /// DirectWrite factory until `show()` is called, and releases all GPU/D2D
 /// surfaces immediately when `hide()` or `close()` runs.
 pub struct NativeViewWindow<V: NativeView> {
-    shared: Arc<Mutex<SharedViewState<V>>>,
+    shared: Rc<RefCell<SharedViewState<V>>>,
     hwnd: Option<HWND>,
 }
 
@@ -1730,7 +1743,7 @@ impl<V: NativeView> NativeViewWindow<V> {
     pub fn new(view: V, ctx: ViewContext) -> Self {
         let allowed = animations_allowed_for(ctx.reduced_motion);
         Self {
-            shared: Arc::new(Mutex::new(SharedViewState {
+            shared: Rc::new(RefCell::new(SharedViewState {
                 view,
                 ctx,
                 actions: Vec::new(),
@@ -1759,14 +1772,13 @@ impl<V: NativeView> NativeViewWindow<V> {
     }
 
     pub fn is_visible(&self) -> bool {
-        self.shared.lock().ok().is_some_and(|s| s.visible)
+        self.shared.try_borrow().is_ok_and(|s| s.visible)
     }
 
     pub fn is_exiting(&self) -> bool {
         self.shared
-            .lock()
-            .ok()
-            .is_some_and(|s| s.transition.is_exiting)
+            .try_borrow()
+            .is_ok_and(|s| s.transition.is_exiting)
     }
 
     pub fn has_hwnd(&self) -> bool {
@@ -1778,17 +1790,17 @@ impl<V: NativeView> NativeViewWindow<V> {
     }
 
     pub fn has_graphics_surface(&self) -> bool {
-        self.shared.lock().ok().is_some_and(|s| s.surface_active)
+        self.shared.try_borrow().is_ok_and(|s| s.surface_active)
     }
 
     pub fn with_view<R>(&self, f: impl FnOnce(&V) -> R) -> R {
-        let state = self.shared.lock().expect("view state mutex poisoned");
+        let state = self.shared.borrow();
         f(&state.view)
     }
 
     pub fn with_view_mut<R>(&self, f: impl FnOnce(&mut V) -> R) -> R {
         let (result, motion_action) = {
-            let mut state = self.shared.lock().expect("view state mutex poisoned");
+            let mut state = self.shared.borrow_mut();
             let result = f(&mut state.view);
             let motion_action = if let Some(hwnd) = self.hwnd.filter(|h| !h.is_invalid()) {
                 if state.visible || state.transition.is_exiting {
@@ -1854,9 +1866,8 @@ impl<V: NativeView> NativeViewWindow<V> {
         };
         let work = monitor_work_area_for_window(hwnd).or_else(primary_work_area);
         let (target_px, is_toast, last_auto_pos) = {
-            let mut state = match self.shared.lock() {
-                Ok(s) => s,
-                Err(_) => return,
+            let Ok(mut state) = self.shared.try_borrow_mut() else {
+                return;
             };
             let spec = state.ctx.spec;
             if spec.size_policy == crate::window_specs::SizePolicy::FixedViewport {
@@ -1892,7 +1903,7 @@ impl<V: NativeView> NativeViewWindow<V> {
         };
         let new_auto =
             apply_content_resize_pos(hwnd, target_px, work, last_auto_pos, recenter, is_toast);
-        if let Ok(mut state) = self.shared.lock() {
+        if let Ok(mut state) = self.shared.try_borrow_mut() {
             state.last_auto_pos = new_auto;
         }
         invalidate_all(hwnd);
@@ -1900,7 +1911,7 @@ impl<V: NativeView> NativeViewWindow<V> {
 
     pub fn set_reduced_motion(&self, reduced: bool) {
         let (hide_now, snap, idle) = {
-            let Ok(mut state) = self.shared.lock() else {
+            let Ok(mut state) = self.shared.try_borrow_mut() else {
                 return;
             };
             let state = &mut *state;
@@ -1944,7 +1955,7 @@ impl<V: NativeView> NativeViewWindow<V> {
 
     pub fn set_context(&self, mut ctx: ViewContext) {
         let reduced = ctx.reduced_motion;
-        let (visible, theme_update) = if let Ok(mut state) = self.shared.lock() {
+        let (visible, theme_update) = if let Ok(mut state) = self.shared.try_borrow_mut() {
             if self.hwnd.is_some() {
                 ctx.dpi = state.ctx.dpi;
                 ctx.max_work_height_dip = state.ctx.max_work_height_dip;
@@ -1968,7 +1979,7 @@ impl<V: NativeView> NativeViewWindow<V> {
                 theme_update.0,
                 theme_update.1,
                 theme_update.2,
-            ) && let Ok(mut state) = self.shared.lock()
+            ) && let Ok(mut state) = self.shared.try_borrow_mut()
             {
                 state.theme_dirty = false;
             }
@@ -1977,7 +1988,7 @@ impl<V: NativeView> NativeViewWindow<V> {
     }
 
     pub fn drain_actions(&self) -> Vec<ViewAction> {
-        let Ok(mut state) = self.shared.lock() else {
+        let Ok(mut state) = self.shared.try_borrow_mut() else {
             return Vec::new();
         };
         let state: &mut SharedViewState<dyn NativeView> = &mut *state;
@@ -1988,7 +1999,7 @@ impl<V: NativeView> NativeViewWindow<V> {
     pub fn show(&mut self) -> bool {
         if self.hwnd.is_none() {
             let (config, activates) = {
-                let Ok(mut state) = self.shared.lock() else {
+                let Ok(mut state) = self.shared.try_borrow_mut() else {
                     return false;
                 };
                 let work_dip =
@@ -2026,7 +2037,7 @@ impl<V: NativeView> NativeViewWindow<V> {
                 return false;
             };
             if let Some(work) = monitor_work_area_for_window(hwnd).or_else(primary_work_area)
-                && let Ok(mut state) = self.shared.lock()
+                && let Ok(mut state) = self.shared.try_borrow_mut()
             {
                 let is_toast = state.ctx.spec.id == WindowSurfaceId::ModeToast;
                 let live_dpi = dpi_for_window(hwnd);
@@ -2070,7 +2081,7 @@ impl<V: NativeView> NativeViewWindow<V> {
             }
             let (is_toast, start_alpha, needs_tick) = self
                 .shared
-                .lock()
+                .try_borrow_mut()
                 .ok()
                 .map(|mut state| {
                     let is_toast = state.ctx.spec.id == WindowSurfaceId::ModeToast;
@@ -2107,7 +2118,7 @@ impl<V: NativeView> NativeViewWindow<V> {
         {
             let already_open = self
                 .shared
-                .lock()
+                .try_borrow()
                 .ok()
                 .filter(|state| state.visible && !state.transition.is_exiting && !state.theme_dirty)
                 .map(|state| state.ctx.spec.activates_on_show);
@@ -2118,7 +2129,7 @@ impl<V: NativeView> NativeViewWindow<V> {
                 return true;
             }
             let (theme_update, activates, is_toast, start_alpha, needs_tick, reshow_pos) = {
-                let Ok(mut state) = self.shared.lock() else {
+                let Ok(mut state) = self.shared.try_borrow_mut() else {
                     return false;
                 };
                 let theme_update = std::mem::take(&mut state.theme_dirty).then(|| {
@@ -2178,7 +2189,7 @@ impl<V: NativeView> NativeViewWindow<V> {
                     force_recenter,
                     is_toast,
                 );
-                if let Ok(mut state) = self.shared.lock() {
+                if let Ok(mut state) = self.shared.try_borrow_mut() {
                     state.last_auto_pos = new_auto;
                 }
             }
@@ -2216,7 +2227,7 @@ impl<V: NativeView> NativeViewWindow<V> {
         let minimized = hwnd_opt.is_some_and(is_window_minimized);
         let animate = self
             .shared
-            .lock()
+            .try_borrow_mut()
             .ok()
             .is_some_and(|mut s| s.request_hide(hwnd_opt.is_some(), minimized, Instant::now()));
         if let Some(hwnd) = hwnd_opt {
@@ -2245,7 +2256,7 @@ impl<V: NativeView> NativeViewWindow<V> {
                 let _ = DestroyWindow(hwnd);
             }
         }
-        if let Ok(mut state) = self.shared.lock() {
+        if let Ok(mut state) = self.shared.try_borrow_mut() {
             let state = &mut *state;
             state.pending_close = false;
             state.last_frame = None;
@@ -2860,7 +2871,7 @@ mod tests {
             .controls
             .push(title_bar_close_record(1, frame.title_bar_rect, &ctx));
         let handler = NativeViewHandler {
-            shared: Arc::new(Mutex::new(SharedViewState {
+            shared: Rc::new(RefCell::new(SharedViewState {
                 view: DummyView,
                 ctx,
                 actions: Vec::new(),
@@ -2894,7 +2905,7 @@ mod tests {
             Locale::EnUs,
         );
         let toast_handler = NativeViewHandler {
-            shared: Arc::new(Mutex::new(SharedViewState {
+            shared: Rc::new(RefCell::new(SharedViewState {
                 view: DummyView,
                 ctx: toast_ctx,
                 actions: Vec::new(),
@@ -3007,7 +3018,7 @@ mod tests {
         // Simulate WM_PAINT having already stored the desired 460 DIP frame before
         // sync_height_to_content() runs.
         {
-            let mut st = win.shared.lock().unwrap();
+            let mut st = win.shared.borrow_mut();
             let frame = st.view.build_frame(&st.ctx, st.ctx.max_work_height_dip);
             st.last_frame = Some(frame);
         }

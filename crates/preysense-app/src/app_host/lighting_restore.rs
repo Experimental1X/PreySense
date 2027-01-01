@@ -208,9 +208,7 @@ impl AppRuntimeCore {
     pub(super) fn log_lighting_host_error(&self, error: &str) {
         if error.starts_with("Keyboard backlight timeout was not acknowledged") {
             if self.log.logger().is_debug_enabled() {
-                self.log
-                    .logger()
-                    .debug(&format!("Lighting host: {error}"));
+                self.log.logger().debug(&format!("Lighting host: {error}"));
             }
             return;
         }
@@ -397,7 +395,9 @@ impl AppRuntimeCore {
                     return;
                 }
                 // The worker may have finished after the initial error check above.
-                let mut error = host.take_error().or(self.lighting_restore.host_error.take());
+                let mut error = host
+                    .take_error()
+                    .or(self.lighting_restore.host_error.take());
                 if error.is_none() && continuous && !host.is_continuous_effect_active() {
                     error = Some("software lighting effect is not running".to_owned());
                 }
@@ -715,26 +715,22 @@ impl AppRuntimeCore {
         } else {
             self.note_user_lighting_edit();
         }
-        if let Some(win) = self.windows.keyboard.as_ref() {
-            let mode_wmi = self.state.active_mode.to_wmi_byte();
-            let mode_key = format!("{mode_wmi:02X}");
-            let mode_hex = self.store.read(|cfg| {
-                cfg.lighting
-                    .power_mode_colors
-                    .iter()
-                    .find(|(k, v)| k.eq_ignore_ascii_case(&mode_key) && !v.trim().is_empty())
-                    .map(|(_, v)| v.clone())
-                    .or_else(|| {
-                        preysense_config::themes::default_power_mode_color(mode_wmi)
-                            .map(str::to_owned)
-                    })
-                    .unwrap_or_else(|| "#00AEC7".to_owned())
-            });
-            let mode_rgb = preysense_ui::theme::Rgba::from_hex(&mode_hex)
-                .map(|c| preysense_contracts::LightingRgb::new(c.r, c.g, c.b));
-            win.with_view_mut(|v| v.set_mode_preview_color(mode_rgb));
-            win.invalidate();
-        }
+        let mode_wmi = self.state.active_mode.to_wmi_byte();
+        let mode_key = format!("{mode_wmi:02X}");
+        let mode_hex = self.store.read(|cfg| {
+            cfg.lighting
+                .power_mode_colors
+                .iter()
+                .find(|(k, v)| k.eq_ignore_ascii_case(&mode_key) && !v.trim().is_empty())
+                .map(|(_, v)| v.clone())
+                .or_else(|| {
+                    preysense_config::themes::default_power_mode_color(mode_wmi).map(str::to_owned)
+                })
+                .unwrap_or_else(|| "#00AEC7".to_owned())
+        });
+        let mode_rgb = preysense_ui::theme::Rgba::from_hex(&mode_hex)
+            .map(|c| preysense_contracts::LightingRgb::new(c.r, c.g, c.b));
+        self.for_each_keyboard_view(|v| v.set_mode_preview_color(mode_rgb));
         let devices = self.discovered_lighting();
         if !devices.is_empty() && (self.lighting_restore.restored_once || !transition) {
             let scope = if transition {
@@ -778,13 +774,11 @@ impl AppRuntimeCore {
     ) {
         self.note_user_lighting_edit();
         let doc_store = LightingDocumentStore::beside_config(self.store.path());
-        let view = self.windows.keyboard.as_ref().map(|w| {
-            w.with_view(|v| {
-                (
-                    v.anim_music_sync_index.min(3) as u8,
-                    v.editor.selected_frame,
-                )
-            })
+        let view = self.read_any_keyboard_view(|v| {
+            (
+                v.anim_music_sync_index.min(3) as u8,
+                v.editor.selected_frame,
+            )
         });
         let view_music = view.map(|(music, _)| music);
         let selected_frame = view.map_or(0, |(_, frame)| frame);
@@ -856,10 +850,7 @@ impl AppRuntimeCore {
                 music_sync,
             }),
         };
-        if let Some(win) = self.windows.keyboard.as_ref() {
-            win.with_view_mut(show_animation_effect);
-            win.invalidate();
-        }
+        self.for_each_keyboard_view(show_animation_effect);
         self.apply_saved_lighting_device(LightingTargetDevice::Keyboard);
     }
 
@@ -869,8 +860,8 @@ impl AppRuntimeCore {
         if !is_animation_effect(effect_id) {
             return;
         }
-        let chosen = self.windows.keyboard.as_ref().and_then(|w| {
-            w.with_view(|v| {
+        let chosen = self
+            .read_any_keyboard_view(|v| {
                 (!v.animation_documents.is_empty() && !v.editor.frames.is_empty()).then(|| {
                     LoadedAnimation {
                         name: v.active_animation_name().to_owned(),
@@ -889,7 +880,7 @@ impl AppRuntimeCore {
                     }
                 })
             })
-        });
+            .flatten();
         if let Some(animation) = chosen {
             let name = animation.name.clone();
             let doc_store = LightingDocumentStore::beside_config(self.store.path());
@@ -1029,10 +1020,7 @@ impl AppRuntimeCore {
         let _ = self.store.mark_dirty_update(Instant::now(), |cfg| {
             cfg.lighting.keyboard.overlay_effect_id = next.clone();
         });
-        if let Some(win) = self.windows.keyboard.as_ref() {
-            win.with_view_mut(|v| show_overlay(v, next.as_deref()));
-            win.invalidate();
-        }
+        self.for_each_keyboard_view(|v| show_overlay(v, next.as_deref()));
         let devices = self.discovered_lighting();
         let (continuous, applies) = self.store.read(|cfg| {
             let profile = profile_for(&cfg.lighting, LightingTargetDevice::Keyboard, &devices);
@@ -1259,10 +1247,8 @@ impl AppRuntimeCore {
         if saved.is_err() {
             return;
         }
-        if enabled != was_enabled
-            && let Some(win) = self.windows.keyboard.as_ref()
-        {
-            win.with_view_mut(|v| v.keyboard_off = !enabled);
+        if enabled != was_enabled {
+            self.for_each_keyboard_view(|v| v.keyboard_off = !enabled);
         }
         if shared && current != next {
             self.apply_mode_brightness();
@@ -1273,10 +1259,7 @@ impl AppRuntimeCore {
         } else {
             self.apply_device_brightness(LightingTargetDevice::Keyboard, next);
         }
-        if let Some(win) = self.windows.keyboard.as_ref() {
-            win.with_view_mut(|v| v.apply_hardware_brightness_readback(next));
-            win.invalidate();
-        }
+        self.for_each_keyboard_view(|v| v.apply_hardware_brightness_readback(next));
     }
 
     // ---- View hydration ----
@@ -1293,14 +1276,11 @@ impl AppRuntimeCore {
         {
             *slot = Some(uses_mode_brightness(&cfg.lighting, device, &devices));
         }
-        if let Some(win) = self.windows.keyboard.as_ref() {
-            win.with_view_mut(|v| hydrate_view(v, &cfg.lighting, &devices));
-            win.invalidate();
-        }
+        self.for_each_keyboard_view(|v| hydrate_view(v, &cfg.lighting, &devices));
     }
 
     fn refresh_brightness_source(&mut self, device: LightingTargetDevice) {
-        if self.windows.keyboard.is_none() {
+        if self.windows.keyboard.is_none() && self.windows.dashboard.is_none() {
             return;
         }
         let devices = self.discovered_lighting();
@@ -1315,13 +1295,12 @@ impl AppRuntimeCore {
 
     /// Shows each device's effective brightness in the Lighting editor.
     pub(super) fn sync_lighting_brightness_view(&self) {
-        let Some(win) = self.windows.keyboard.as_ref() else {
+        if self.windows.keyboard.is_none() && self.windows.dashboard.is_none() {
             return;
-        };
+        }
         let cfg = self.store.shared_snapshot();
         let devices = self.discovered_lighting();
-        win.with_view_mut(|v| show_brightness(v, &cfg.lighting, &devices));
-        win.invalidate();
+        self.for_each_keyboard_view(|v| show_brightness(v, &cfg.lighting, &devices));
     }
 
     /// Copies migrated C# lighting into the logical device keys the editor writes.
@@ -1355,7 +1334,7 @@ impl AppRuntimeCore {
                     .insert(device_lighting_key(device).to_owned(), profile);
             }
         });
-        if self.windows.keyboard.is_some() {
+        if self.windows.keyboard.is_some() || self.windows.dashboard.is_some() {
             self.sync_lighting_devices_to_view();
         }
     }
@@ -3290,7 +3269,8 @@ mod tests {
         };
         wait_discover(&f.rec, 1);
         let _ = f.settle();
-        f.core.poll_lighting_restore(t0 + Duration::from_millis(100));
+        f.core
+            .poll_lighting_restore(t0 + Duration::from_millis(100));
         assert!(
             matches!(f.core.lighting_restore.phase, Phase::Discovering { .. }),
             "empty discovery before DISCOVERY_LIMIT must keep retrying"
@@ -3310,7 +3290,8 @@ mod tests {
         g.core.begin_startup_lighting_restore(g0);
         wait_discover(&g.rec, 1);
         let _ = g.settle();
-        g.core.poll_lighting_restore(g0 + Duration::from_millis(100));
+        g.core
+            .poll_lighting_restore(g0 + Duration::from_millis(100));
         assert!(matches!(
             g.core.lighting_restore.phase,
             Phase::Discovering { .. }

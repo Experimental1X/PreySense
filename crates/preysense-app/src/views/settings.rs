@@ -86,7 +86,10 @@ struct SettingsLayout {
 const SETTINGS_POPUP_NODE_BASE: u64 = 0x2100;
 const SETTINGS_FOOTER_NODE_BASE: u64 = 0x2140;
 
-fn nav_row_bg(st: InteractionState, theme: &preysense_ui::theme::ThemeTokens) -> preysense_ui::theme::Rgba {
+fn nav_row_bg(
+    st: InteractionState,
+    theme: &preysense_ui::theme::ThemeTokens,
+) -> preysense_ui::theme::Rgba {
     if st.pressed {
         theme.button_second
     } else if st.hovered {
@@ -109,6 +112,7 @@ const POPUP_UPDATE_FREQ: usize = 1;
 #[derive(Debug)]
 pub struct SettingsWindowView {
     pub snapshot: SettingsSnapshot,
+    pub embedded_width_dip: Option<f32>,
     scroll: ScrollViewState,
     hovered_id: Option<String>,
     pressed_id: Option<String>,
@@ -129,6 +133,7 @@ impl SettingsWindowView {
     pub fn new(snapshot: SettingsSnapshot) -> Self {
         Self {
             snapshot,
+            embedded_width_dip: None,
             scroll: ScrollViewState::default(),
             hovered_id: None,
             pressed_id: None,
@@ -158,7 +163,9 @@ impl SettingsWindowView {
         l: &SettingsLayout,
         ctx: &ViewContext,
     ) -> (DipRect, f32, Vec<String>, usize) {
-        let w = 155.0_f32.max(110.0).min((l.update_freq_row.width * 0.55).max(110.0));
+        let w = 155.0_f32
+            .max(110.0)
+            .min((l.update_freq_row.width * 0.55).max(110.0));
         let anchor = DipRect::new(
             l.update_freq_row.right() - w,
             l.update_freq_row.center_y() - SpacingTokens::DROPDOWN_HEIGHT * 0.5,
@@ -271,7 +278,13 @@ impl SettingsWindowView {
         ctx: &ViewContext,
         max_work_height_dip: f32,
     ) -> (DipSize, SettingsLayout) {
-        let win_w = ctx.spec.width_dip as f32;
+        let embedded = self.embedded_width_dip.is_some();
+        let win_w = self.embedded_width_dip.unwrap_or(ctx.spec.width_dip as f32);
+        let title_h = if embedded {
+            0.0
+        } else {
+            SpacingTokens::TITLE_BAR_HEIGHT
+        };
         let pad_x = 14.0_f32;
         let card_w = win_w - pad_x * 2.0;
         let cp = SpacingTokens::CARD_PADDING;
@@ -306,17 +319,17 @@ impl SettingsWindowView {
         let content_height = y;
         let footer_h = WindowFooterSurface::desired_height();
         let footer_margin_v = SpacingTokens::WINDOW_FOOTER_MARGIN.vertical();
-        let total_desired =
-            SpacingTokens::TITLE_BAR_HEIGHT + content_height + footer_h + footer_margin_v;
-        let win_size = ctx.clamp_content_size(win_w, total_desired, max_work_height_dip);
+        let total_desired = title_h + content_height + footer_h + footer_margin_v;
+        let win_size = if embedded {
+            DipSize::new(win_w, max_work_height_dip)
+        } else {
+            ctx.clamp_content_size(win_w, total_desired, max_work_height_dip)
+        };
         let footer_rect = footer_rect_for_window(win_size);
-        let scroll_h = (footer_rect.y
-            - SpacingTokens::WINDOW_FOOTER_MARGIN.top
-            - SpacingTokens::TITLE_BAR_HEIGHT)
-            .max(0.0);
-        let scroll_viewport = DipRect::new(0.0, SpacingTokens::TITLE_BAR_HEIGHT, win_w, scroll_h);
+        let scroll_h = (footer_rect.y - SpacingTokens::WINDOW_FOOTER_MARGIN.top - title_h).max(0.0);
+        let scroll_viewport = DipRect::new(0.0, title_h, win_w, scroll_h);
 
-        let oy = SpacingTokens::TITLE_BAR_HEIGHT - self.scroll.scroll_y;
+        let oy = title_h - self.scroll.scroll_y;
         let shift = |r: DipRect| DipRect::new(r.x, r.y + oy, r.width, r.height);
 
         let app_card = shift(app_rel);
@@ -336,12 +349,8 @@ impl SettingsWindowView {
         let links_card = shift(links_rel);
         let nav_pad = SpacingTokens::STANDARD_ROW_MARGIN_V;
         let nav_w = card_w - nav_pad * 2.0;
-        let personalization_row = DipRect::new(
-            links_card.x + nav_pad,
-            links_card.y + nav_pad,
-            nav_w,
-            row_h,
-        );
+        let personalization_row =
+            DipRect::new(links_card.x + nav_pad, links_card.y + nav_pad, nav_w, row_h);
         let hotkeys_row = DipRect::new(
             links_card.x + nav_pad,
             personalization_row.bottom() + row_gap,
@@ -402,10 +411,14 @@ impl NativeView for SettingsWindowView {
         frame.footer_rect = Some(l.footer_rect);
 
         let mut id = 10u64;
-        frame
-            .controls
-            .push(title_bar_close_record(id, frame.title_bar_rect, ctx));
-        id += 1;
+        if self.embedded_width_dip.is_none() {
+            frame
+                .controls
+                .push(title_bar_close_record(id, frame.title_bar_rect, ctx));
+            id += 1;
+        } else {
+            frame.title_bar_rect = DipRect::ZERO;
+        }
 
         frame.controls.push(ControlRecord::toggle(
             id,
@@ -506,14 +519,16 @@ impl NativeView for SettingsWindowView {
         ctx: &ViewContext,
     ) -> Result<(), RenderError> {
         let (_, l) = self.compute_layout(ctx, frame.window_size.height);
-        draw_title_bar(
-            canvas,
-            frame.title_bar_rect,
-            ctx.tr(StringKey::Settings),
-            "",
-            self.state_for("BtnClose", true),
-            ctx,
-        )?;
+        if self.embedded_width_dip.is_none() {
+            draw_title_bar(
+                canvas,
+                frame.title_bar_rect,
+                ctx.tr(StringKey::Settings),
+                "",
+                self.state_for("BtnClose", true),
+                ctx,
+            )?;
+        }
 
         canvas.push_clip(l.scroll_viewport);
 
@@ -751,7 +766,11 @@ impl NativeView for SettingsWindowView {
         self.hovered_id = None;
         self.pressed_id = None;
         self.popup = DropdownPopupState::default();
-        for id in [ids::PERSONALIZATION, ids::HOTKEYS, ids::HARDWARE_DIAGNOSTICS] {
+        for id in [
+            ids::PERSONALIZATION,
+            ids::HOTKEYS,
+            ids::HARDWARE_DIAGNOSTICS,
+        ] {
             self.motion.cancel_node(hash_control_id(id));
         }
     }
@@ -847,7 +866,8 @@ impl NativeView for SettingsWindowView {
                         let from_bg = nav_row_bg(prev_st, &ctx.theme);
                         let to_bg = nav_row_bg(next_st, &ctx.theme);
                         if from_bg != to_bg {
-                            self.motion.trigger_hover_color(node_id, from_bg, to_bg, now);
+                            self.motion
+                                .trigger_hover_color(node_id, from_bg, to_bg, now);
                         }
                     }
                     ids::CHECK_UPDATES => {
@@ -1015,12 +1035,8 @@ impl NativeView for SettingsWindowView {
                     let from_bg = nav_row_bg(prev_st, &ctx.theme);
                     let to_bg = nav_row_bg(next_st, &ctx.theme);
                     if from_bg != to_bg {
-                        self.motion.trigger_hover_color(
-                            hash_control_id(pid),
-                            from_bg,
-                            to_bg,
-                            now,
-                        );
+                        self.motion
+                            .trigger_hover_color(hash_control_id(pid), from_bg, to_bg, now);
                     }
                 }
                 ids::CHECK_UPDATES => {
@@ -1119,9 +1135,33 @@ impl NativeView for SettingsWindowView {
                 );
                 vec![ViewAction::SetLcdOverdrive(next)]
             }
-            ids::PERSONALIZATION => vec![ViewAction::OpenWindow(WindowSurfaceId::Personalization)],
-            ids::HOTKEYS => vec![ViewAction::OpenWindow(WindowSurfaceId::Hotkeys)],
-            ids::HARDWARE_DIAGNOSTICS => vec![ViewAction::OpenWindow(WindowSurfaceId::Diagnostics)],
+            ids::PERSONALIZATION => {
+                if self.embedded_width_dip.is_some() {
+                    vec![ViewAction::SelectSettingsSubTab(
+                        crate::views::dashboard::SettingsSubTab::Personalization,
+                    )]
+                } else {
+                    vec![ViewAction::OpenWindow(WindowSurfaceId::Personalization)]
+                }
+            }
+            ids::HOTKEYS => {
+                if self.embedded_width_dip.is_some() {
+                    vec![ViewAction::SelectSettingsSubTab(
+                        crate::views::dashboard::SettingsSubTab::Hotkeys,
+                    )]
+                } else {
+                    vec![ViewAction::OpenWindow(WindowSurfaceId::Hotkeys)]
+                }
+            }
+            ids::HARDWARE_DIAGNOSTICS => {
+                if self.embedded_width_dip.is_some() {
+                    vec![ViewAction::SelectSettingsSubTab(
+                        crate::views::dashboard::SettingsSubTab::Diagnostics,
+                    )]
+                } else {
+                    vec![ViewAction::OpenWindow(WindowSurfaceId::Diagnostics)]
+                }
+            }
             ids::CHECK_UPDATES => vec![ViewAction::CheckForUpdates],
             ids::QUIT => vec![ViewAction::QuitApplication],
             _ => Vec::new(),
@@ -1329,7 +1369,10 @@ mod tests {
         let _ = view.handle_pointer_down(pt, MouseButton::Left, &ctx);
         let actions = view.handle_pointer_up(pt, MouseButton::Left, &ctx);
         assert_eq!(actions, vec![ViewAction::SetRunOnStartup(true)]);
-        assert_eq!(view.motion.switch_visual(nid, true, false, false).target, 1.0);
+        assert_eq!(
+            view.motion.switch_visual(nid, true, false, false).target,
+            1.0
+        );
         assert!(view.motion.has_active());
 
         // Rollback via set_snapshot redirects back toward 0.0.
@@ -1337,6 +1380,9 @@ mod tests {
             run_on_startup: false,
             ..Default::default()
         });
-        assert_eq!(view.motion.switch_visual(nid, false, false, false).target, 0.0);
+        assert_eq!(
+            view.motion.switch_visual(nid, false, false, false).target,
+            0.0
+        );
     }
 }

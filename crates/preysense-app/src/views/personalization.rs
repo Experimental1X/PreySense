@@ -605,6 +605,7 @@ struct BootMotionState {
 #[derive(Debug)]
 pub struct PersonalizationView {
     pub snapshot: PersonalizationSnapshot,
+    pub embedded_width_dip: Option<f32>,
     custom_theme: CustomThemeView,
     glass_accent_box: TextBox,
     dragging_glass_accent: bool,
@@ -641,6 +642,7 @@ impl PersonalizationView {
         glass_accent_box.automation_id = "Personalization.GlassAccentHex".to_string();
         Self {
             snapshot,
+            embedded_width_dip: None,
             custom_theme: CustomThemeView::new(initial_palette),
             glass_accent_box,
             dragging_glass_accent: false,
@@ -745,11 +747,7 @@ impl PersonalizationView {
         (boot_avail, can_browse, can_restore)
     }
 
-    pub fn set_boot_animation_state(
-        &mut self,
-        enabled: Option<bool>,
-        cap: RuntimeCapabilityState,
-    ) {
+    pub fn set_boot_animation_state(&mut self, enabled: Option<bool>, cap: RuntimeCapabilityState) {
         let prev_checked = self
             .boot_motion
             .switch_checked
@@ -775,7 +773,9 @@ impl PersonalizationView {
         let prev_checked = self.boot_motion.switch_checked.unwrap_or(next_checked);
         if self.boot_motion.switch != next_switch || prev_checked != next_checked {
             let row = SettingSwitchRow {
-                title: ctx.tr(StringKey::Personalization_Boot_Animation_Sound).to_string(),
+                title: ctx
+                    .tr(StringKey::Personalization_Boot_Animation_Sound)
+                    .to_string(),
                 icon_key: None,
                 warning_tooltip: None,
                 switch: RectangularSwitch {
@@ -891,7 +891,13 @@ impl PersonalizationView {
         ctx: &ViewContext,
         max_work_height_dip: f32,
     ) -> (DipSize, PersonalizationLayout) {
-        let win_w = ctx.spec.width_dip as f32;
+        let embedded = self.embedded_width_dip.is_some();
+        let win_w = self.embedded_width_dip.unwrap_or(ctx.spec.width_dip as f32);
+        let title_h = if embedded {
+            0.0
+        } else {
+            SpacingTokens::TITLE_BAR_HEIGHT
+        };
         let pad_x = 14.0_f32;
         let card_w = win_w - pad_x * 2.0;
         let cp = SpacingTokens::CARD_PADDING;
@@ -931,23 +937,19 @@ impl PersonalizationView {
         let content_height =
             8.0 + main_h + mid_gap + custom_h + SpacingTokens::MAIN_SECTION_MARGIN + boot_h + 12.0;
 
-        let win_size = ctx.clamp_content_size(
-            win_w,
-            SpacingTokens::TITLE_BAR_HEIGHT + content_height,
-            max_work_height_dip,
-        );
-        let scroll_viewport = DipRect::new(
-            0.0,
-            SpacingTokens::TITLE_BAR_HEIGHT,
-            win_w,
-            (win_size.height - SpacingTokens::TITLE_BAR_HEIGHT).max(0.0),
-        );
+        let win_size = if embedded {
+            DipSize::new(win_w, max_work_height_dip)
+        } else {
+            ctx.clamp_content_size(win_w, title_h + content_height, max_work_height_dip)
+        };
+        let scroll_viewport =
+            DipRect::new(0.0, title_h, win_w, (win_size.height - title_h).max(0.0));
 
         let offset = self
             .scroll
             .scroll_y
             .min((content_height - scroll_viewport.height).max(0.0));
-        let oy = SpacingTokens::TITLE_BAR_HEIGHT - offset;
+        let oy = title_h - offset;
         let main_card = DipRect::new(pad_x, 8.0 + oy, card_w, main_h);
         let mut y = main_card.y + cp;
         let language_row = DipRect::new(main_card.x + cp, y, inner_w, row_h);
@@ -982,7 +984,13 @@ impl PersonalizationView {
             } else {
                 None
             };
-            (Some(ar), Some(swatch_rect), Some(box_rect), reset_rect, note)
+            (
+                Some(ar),
+                Some(swatch_rect),
+                Some(box_rect),
+                reset_rect,
+                note,
+            )
         } else {
             (None, None, None, None, None)
         };
@@ -1032,12 +1040,8 @@ impl PersonalizationView {
             block_y + 12.0
         };
         let boot_logo_text_rect = DipRect::new(col_x, title_y, (col_w - 22.0).max(0.0), 20.0);
-        let boot_logo_info_rect = DipRect::new(
-            (col_x + col_w - 16.0).max(col_x),
-            title_y,
-            16.0,
-            20.0,
-        );
+        let boot_logo_info_rect =
+            DipRect::new((col_x + col_w - 16.0).max(col_x), title_y, 16.0, 20.0);
         let boot_logo_status_rect =
             DipRect::new(col_x, boot_logo_text_rect.bottom() + 2.0, col_w, 18.0);
         let btn_h = 30.0_f32;
@@ -1095,10 +1099,14 @@ impl NativeView for PersonalizationView {
         frame.content_height = l.content_height;
 
         let mut id = 10u64;
-        frame
-            .controls
-            .push(title_bar_close_record(id, frame.title_bar_rect, ctx));
-        id += 1;
+        if self.embedded_width_dip.is_none() {
+            frame
+                .controls
+                .push(title_bar_close_record(id, frame.title_bar_rect, ctx));
+            id += 1;
+        } else {
+            frame.title_bar_rect = DipRect::ZERO;
+        }
 
         frame.controls.push(ControlRecord::combo(
             id,
@@ -1219,14 +1227,16 @@ impl NativeView for PersonalizationView {
         ctx: &ViewContext,
     ) -> Result<(), RenderError> {
         let (_, l) = self.compute_layout(ctx, frame.window_size.height);
-        draw_title_bar(
-            canvas,
-            frame.title_bar_rect,
-            ctx.tr(StringKey::Personalization),
-            "",
-            self.state_for("BtnClose", true),
-            ctx,
-        )?;
+        if self.embedded_width_dip.is_none() {
+            draw_title_bar(
+                canvas,
+                frame.title_bar_rect,
+                ctx.tr(StringKey::Personalization),
+                "",
+                self.state_for("BtnClose", true),
+                ctx,
+            )?;
+        }
 
         canvas.push_clip(l.scroll_viewport);
 
@@ -1329,9 +1339,10 @@ impl NativeView for PersonalizationView {
         if let (Some(custom_clip), Some(custom_l)) =
             (l.custom_theme_clip, l.custom_theme_layout.as_ref())
         {
-            let custom_p = self
-                .motion
-                .reveal_progress(PERS_CUSTOM_THEME_NODE_ID, self.snapshot.theme == ApplicationTheme::Custom);
+            let custom_p = self.motion.reveal_progress(
+                PERS_CUSTOM_THEME_NODE_ID,
+                self.snapshot.theme == ApplicationTheme::Custom,
+            );
             let tx = preysense_ui::controls::CollapsibleSection::push_body_transition(
                 canvas,
                 custom_clip,
@@ -1354,7 +1365,9 @@ impl NativeView for PersonalizationView {
         )?;
         let (boot_avail, can_browse, can_restore) = self.boot_capabilities();
         SettingSwitchRow {
-            title: ctx.tr(StringKey::Personalization_Boot_Animation_Sound).to_string(),
+            title: ctx
+                .tr(StringKey::Personalization_Boot_Animation_Sound)
+                .to_string(),
             icon_key: None,
             warning_tooltip: None,
             switch: RectangularSwitch {
