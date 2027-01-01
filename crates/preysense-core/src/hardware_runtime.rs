@@ -4229,6 +4229,7 @@ impl ProductionHardwareBackend {
         let dds_unavailable =
             !dds_available || dds_status.is_some_and(|s| !s.is_supported && s.kmd_response == 0);
         let is_drs_fallback_active = !discrete
+            && (bios_mux_supported == Some(false) || self.fan_profile.is_none())
             && bios_mux_supported != Some(true)
             && disabled != Some(true)
             && single_adapter
@@ -4307,6 +4308,7 @@ impl ProductionHardwareBackend {
 
         if let Some(err_msg) = mux_unverified_msg {
             let can_drs_fallback = !bios_discrete
+                && (self.firmware_mux_supported() == Some(false) || self.fan_profile.is_none())
                 && self.firmware_mux_supported() != Some(true)
                 && tile != GpuModeTile::DgpuOnly
                 && self
@@ -4320,11 +4322,11 @@ impl ProductionHardwareBackend {
                     .power_gate
                     .provider()
                     .has_single_nvidia_display_adapter()
+                && preysense_gpu::drs::is_drs_available(true)
                 && self.subsystems.dds.as_ref().is_none_or(|d| {
                     let (_, st) = d.get_status();
                     st.is_some_and(|s| !s.is_supported && s.kmd_response == 0)
-                })
-                && preysense_gpu::drs::is_drs_available(true);
+                });
             if !can_drs_fallback {
                 return CommandResult::temp_unavailable(request_id, generation, err_msg);
             }
@@ -4410,6 +4412,8 @@ impl ProductionHardwareBackend {
                 let Some(dds) = &self.subsystems.dds else {
                     if !restoring_nvidia
                         && firmware_mux.is_none()
+                        && (self.firmware_mux_supported() == Some(false)
+                            || self.fan_profile.is_none())
                         && self.firmware_mux_supported() != Some(true)
                         && self
                             .subsystems
@@ -4474,6 +4478,7 @@ impl ProductionHardwareBackend {
                 if before_status.is_some_and(|s| !s.is_supported && s.kmd_response == 0)
                     && !restoring_nvidia
                     && firmware_mux.is_none()
+                    && (self.firmware_mux_supported() == Some(false) || self.fan_profile.is_none())
                     && self.firmware_mux_supported() != Some(true)
                     && self
                         .subsystems
@@ -4577,6 +4582,7 @@ impl ProductionHardwareBackend {
                     );
                 }
                 if firmware_mux.is_none()
+                    && (self.firmware_mux_supported() == Some(false) || self.fan_profile.is_none())
                     && self.firmware_mux_supported() != Some(true)
                     && self
                         .subsystems
