@@ -55,10 +55,17 @@ impl TelemetryMetrics {
 
     pub const TEMPERATURES: Self = Self(Self::CPU_TEMPERATURE.0 | Self::GPU_TEMPERATURE.0);
     pub(crate) const GPU_SENSORS: Self = Self(
-        Self::GPU_TEMPERATURE.0 | Self::GPU_USAGE.0 | Self::GPU_POWER.0
-            | Self::GPU_VOLTAGE.0 | Self::GPU_MEMORY.0 | Self::GPU_MEMORY_CLOCK.0
-            | Self::GPU_ACTIVE_CLOCK.0 | Self::GPU_THROTTLE_REASONS.0
-            | Self::GPU_POWER_LIMIT.0 | Self::GPU_MEMORY_TEMPERATURE.0 | Self::GPU_HOTSPOT.0,
+        Self::GPU_TEMPERATURE.0
+            | Self::GPU_USAGE.0
+            | Self::GPU_POWER.0
+            | Self::GPU_VOLTAGE.0
+            | Self::GPU_MEMORY.0
+            | Self::GPU_MEMORY_CLOCK.0
+            | Self::GPU_ACTIVE_CLOCK.0
+            | Self::GPU_THROTTLE_REASONS.0
+            | Self::GPU_POWER_LIMIT.0
+            | Self::GPU_MEMORY_TEMPERATURE.0
+            | Self::GPU_HOTSPOT.0,
     );
     pub const HARDWARE: Self = Self(
         0x007F_FFFF
@@ -71,6 +78,7 @@ impl TelemetryMetrics {
     pub const MAIN_WINDOW_METRICS: Self = Self(
         Self::TEMPERATURES.0
             | Self::CPU_POWER.0
+            | Self::CPU_CLOCK.0
             | Self::GPU_POWER.0
             | Self::CPU_FAN_RPM.0
             | Self::GPU_FAN_RPM.0
@@ -712,9 +720,8 @@ mod tests {
         assert!(!cpu_details::metrics_need_gpu_sensors(clocks));
 
         dt.set_consumer(TelemetryDemand::FAN_CONTROLLER, true);
-        let mixed = dt.resolved_metrics(
-            TelemetryDemand::OVERLAY.union(TelemetryDemand::FAN_CONTROLLER),
-        );
+        let mixed =
+            dt.resolved_metrics(TelemetryDemand::OVERLAY.union(TelemetryDemand::FAN_CONTROLLER));
         assert!(mixed.contains(TelemetryMetrics::CPU_EFFECTIVE_CLOCK));
         assert!(mixed.contains(TelemetryMetrics::TEMPERATURES));
         assert!(mixed.contains(TelemetryMetrics::CPU_POWER));

@@ -1070,6 +1070,15 @@ fn build_dashboard_snapshot(
         cpu_power_watts: snap
             .and_then(|s| s.cpu.package_power_watts.value)
             .map(f64::from),
+        cpu_clock_mhz: snap
+            .and_then(|s| {
+                s.cpu
+                    .active_clock_mhz
+                    .value
+                    .or(s.cpu.effective_clock_mhz.value)
+            })
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0),
         cpu_rpm: snap.and_then(|s| s.fans.cpu_rpm.value),
         gpu_temp_c: snap.and_then(|s| s.gpu.temp_celsius.value).map(f64::from),
         gpu_power_watts: snap
@@ -1081,6 +1090,15 @@ fn build_dashboard_snapshot(
             })
             .and_then(|s| s.gpu.power_watts.value)
             .map(f64::from),
+        gpu_clock_mhz: snap
+            .filter(|s| {
+                !matches!(
+                    s.gpu.supply,
+                    GpuSensorSupply::ConfirmedAsleep | GpuSensorSupply::IdleSuppressed
+                )
+            })
+            .and_then(|s| s.gpu.core_clock_mhz.value)
+            .filter(|&v| v > 0),
         gpu_rpm: snap.and_then(|s| s.fans.gpu_rpm.value),
         battery_percent: snap
             .and_then(|s| s.battery.percent.value)
@@ -18679,6 +18697,32 @@ mod tests {
         });
         assert_eq!(t_mode, PowerMode::Turbo);
         assert_eq!(f_mode, PowerMode::Turbo);
+
+        // Sleeping dGPU hides gpu_clock_mhz without waking the GPU, while CPU clock displays.
+        let mut sleeping = preysense_contracts::TelemetrySnapshot::default();
+        sleeping.cpu.active_clock_mhz = preysense_contracts::TelemetrySample::fresh(3850, 1);
+        sleeping.gpu.supply = preysense_contracts::GpuSensorSupply::ConfirmedAsleep;
+        sleeping.gpu.core_clock_mhz = preysense_contracts::TelemetrySample::fresh(1650, 1);
+        core.state.latest_telemetry = Some(sleeping);
+        core.sync_open_window_snapshots(WindowSurfaceId::Dashboard);
+        let (cpu_clk, gpu_clk) = core.windows.dashboard.as_ref().unwrap().with_view(|v| {
+            let s = v.build_frame(
+                &crate::views::common::ViewContext::new(
+                    WindowSurfaceId::Dashboard,
+                    preysense_ui::theme::ThemeTokens::default(),
+                    preysense_i18n::Locale::EnUs,
+                ),
+                900.0,
+            );
+            (
+                s.find_control("Dashboard.CpuTelemetry")
+                    .and_then(|c| c.value),
+                s.find_control("Dashboard.GpuTelemetry")
+                    .and_then(|c| c.value),
+            )
+        });
+        assert!(cpu_clk.as_deref().is_some_and(|s| s.contains("3.85 GHz")));
+        assert!(gpu_clk.as_deref().is_some_and(|s| s.ends_with("• —")));
 
         core.shutdown();
         let _ = fs::remove_dir_all(&dir);

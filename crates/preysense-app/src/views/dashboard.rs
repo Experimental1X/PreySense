@@ -134,6 +134,14 @@ fn format_pill_temperature(celsius: Option<f64>, unit: TemperatureUnit) -> Strin
     format_temperature(celsius, unit, false)
 }
 
+fn format_clock_speed(mhz: Option<u32>, prefer_ghz: bool) -> String {
+    match mhz.filter(|&m| m > 0) {
+        Some(m) if prefer_ghz && m >= 1000 => format!("{:.2} GHz", f64::from(m) / 1000.0),
+        Some(m) => format!("{m} MHz"),
+        None => EM_DASH.to_string(),
+    }
+}
+
 fn mode_accent(mode: PowerMode) -> Rgba {
     match mode {
         PowerMode::Turbo => V5_TURBO_RED,
@@ -193,6 +201,7 @@ pub struct DashboardSnapshot {
     pub available_modes: Vec<PowerMode>,
     pub cpu_temp_c: Option<f64>,
     pub cpu_power_watts: Option<f64>,
+    pub cpu_clock_mhz: Option<u32>,
     pub cpu_rpm: Option<u32>,
 
     pub show_gpu_mode_section: bool,
@@ -200,6 +209,7 @@ pub struct DashboardSnapshot {
     pub enabled_gpu_tiles: Vec<GpuModeTile>,
     pub gpu_temp_c: Option<f64>,
     pub gpu_power_watts: Option<f64>,
+    pub gpu_clock_mhz: Option<u32>,
     pub gpu_rpm: Option<u32>,
 
     pub active_adapter_name: Option<String>,
@@ -244,12 +254,14 @@ impl Default for DashboardSnapshot {
             available_modes: PowerMode::ALL.to_vec(),
             cpu_temp_c: None,
             cpu_power_watts: None,
+            cpu_clock_mhz: None,
             cpu_rpm: None,
             show_gpu_mode_section: true,
             active_gpu_tile: Some(GpuModeTile::Optimus),
             enabled_gpu_tiles: DASHBOARD_GPU_TILE_ORDER.to_vec(),
             gpu_temp_c: None,
             gpu_power_watts: None,
+            gpu_clock_mhz: None,
             gpu_rpm: None,
             active_adapter_name: None,
             displays: Vec::new(),
@@ -765,6 +777,8 @@ impl DashboardView {
         const ODOM_BATT_WATTS: u64 = 6;
         const ODOM_CPU_POWER: u64 = 7;
         const ODOM_GPU_POWER: u64 = 8;
+        const ODOM_CPU_CLOCK: u64 = 9;
+        const ODOM_GPU_CLOCK: u64 = 10;
         let cpu_temp =
             format_pill_temperature(self.snapshot.cpu_temp_c, self.snapshot.temperature_unit);
         let cpu_power_val = self
@@ -772,6 +786,7 @@ impl DashboardView {
             .cpu_power_watts
             .filter(|v| v.is_finite() && *v >= 0.0);
         let cpu_power = preysense_i18n::format_watts(self.last_locale, cpu_power_val);
+        let cpu_clock = format_clock_speed(self.snapshot.cpu_clock_mhz, true);
         let cpu_rpm = format_rpm(self.snapshot.cpu_rpm);
         let gpu_temp =
             format_pill_temperature(self.snapshot.gpu_temp_c, self.snapshot.temperature_unit);
@@ -780,6 +795,7 @@ impl DashboardView {
             .gpu_power_watts
             .filter(|v| v.is_finite() && *v >= 0.0);
         let gpu_power = preysense_i18n::format_watts(self.last_locale, gpu_power_val);
+        let gpu_clock = format_clock_speed(self.snapshot.gpu_clock_mhz, false);
         let gpu_rpm = format_rpm(self.snapshot.gpu_rpm);
         let batt_pct = self
             .snapshot
@@ -792,6 +808,15 @@ impl DashboardView {
         self.odometer
             .update(ODOM_CPU_POWER, &cpu_power, cpu_power_val, now);
         self.odometer.update(
+            ODOM_CPU_CLOCK,
+            &cpu_clock,
+            self.snapshot
+                .cpu_clock_mhz
+                .filter(|&m| m > 0)
+                .map(f64::from),
+            now,
+        );
+        self.odometer.update(
             ODOM_CPU_RPM,
             &cpu_rpm,
             self.snapshot.cpu_rpm.map(f64::from),
@@ -801,6 +826,15 @@ impl DashboardView {
             .update(ODOM_GPU_TEMP, &gpu_temp, self.snapshot.gpu_temp_c, now);
         self.odometer
             .update(ODOM_GPU_POWER, &gpu_power, gpu_power_val, now);
+        self.odometer.update(
+            ODOM_GPU_CLOCK,
+            &gpu_clock,
+            self.snapshot
+                .gpu_clock_mhz
+                .filter(|&m| m > 0)
+                .map(f64::from),
+            now,
+        );
         self.odometer.update(
             ODOM_GPU_RPM,
             &gpu_rpm,
@@ -1711,7 +1745,6 @@ impl DashboardView {
                 refresh_combo_rect,
                 battery_rect: Some(battery_rect),
                 battery_charge_limit_rect,
-                battery_rect: Some(battery_rect),
                 monitor_header: None,
                 monitor_tab_telemetry: None,
                 monitor_tab_overlay: None,
@@ -2001,10 +2034,11 @@ impl DashboardView {
         icon_key: &'static str,
         temp_c: Option<f64>,
         watts: Option<f64>,
-        rpm: Option<u32>,
+        clock_mhz: Option<u32>,
+        prefer_ghz: bool,
         odom_temp_slot: u64,
         odom_power_slot: u64,
-        odom_rpm_slot: u64,
+        odom_clock_slot: u64,
         ctx: &ViewContext,
         now: Instant,
     ) -> Result<(), RenderError> {
@@ -2108,7 +2142,7 @@ impl DashboardView {
             None,
         )?;
 
-        // Bottom metrics row: Power (left) | Fan RPM (right)
+        // Bottom metrics row: Power (left) | Clock Speed (right)
         let footer_y = rect.bottom() - 32.0;
         let half_w = ((rect.width - 20.0) * 0.5).max(30.0);
         let metric_fmt = TextFormatKey::new(
@@ -2122,7 +2156,7 @@ impl DashboardView {
 
         let power_val = watts.filter(|v| v.is_finite() && *v >= 0.0);
         let power_str = preysense_i18n::format_watts(ctx.locale, power_val);
-        let rpm_str = format_rpm(rpm);
+        let clock_str = format_clock_speed(clock_mhz, prefer_ghz);
         let p_rect = DipRect::new(rect.x + 8.0, footer_y, half_w, 22.0);
         let r_rect = DipRect::new(rect.x + 12.0 + half_w, footer_y, half_w, 22.0);
         canvas.fill_rounded_rect(p_rect, 3.0, V5_CARD_BG)?;
@@ -2139,10 +2173,10 @@ impl DashboardView {
         self.odometer.draw_text(
             canvas,
             r_rect,
-            &rpm_str,
+            &clock_str,
             &metric_fmt,
             V5_TEXT_SECONDARY,
-            odom_rpm_slot,
+            odom_clock_slot,
             now,
         )?;
         Ok(())
@@ -3025,13 +3059,13 @@ impl NativeView for DashboardView {
                     .cpu_power_watts
                     .filter(|v| v.is_finite() && *v >= 0.0),
             );
-            let cpu_rpm = format_rpm(self.snapshot.cpu_rpm);
+            let cpu_clock = format_clock_speed(self.snapshot.cpu_clock_mhz, true);
             frame.controls.push(ControlRecord::text(
                 next_id,
                 "Dashboard.CpuTelemetry",
                 ctx.tr(StringKey::Performance_Mode),
                 layout.cpu_gauge_rect,
-                Some(format!("CPU: {cpu_temp} • {cpu_power} • {cpu_rpm}")),
+                Some(format!("CPU: {cpu_temp} • {cpu_power} • {cpu_clock}")),
             ));
             next_id += 1;
 
@@ -3043,13 +3077,13 @@ impl NativeView for DashboardView {
                     .gpu_power_watts
                     .filter(|v| v.is_finite() && *v >= 0.0),
             );
-            let gpu_rpm = format_rpm(self.snapshot.gpu_rpm);
+            let gpu_clock = format_clock_speed(self.snapshot.gpu_clock_mhz, false);
             frame.controls.push(ControlRecord::text(
                 next_id,
                 "Dashboard.GpuTelemetry",
                 ctx.tr(StringKey::GPU_Mode),
                 layout.gpu_gauge_rect,
-                Some(format!("GPU: {gpu_temp} • {gpu_power} • {gpu_rpm}")),
+                Some(format!("GPU: {gpu_temp} • {gpu_power} • {gpu_clock}")),
             ));
             next_id += 1;
         }
@@ -3750,10 +3784,11 @@ impl NativeView for DashboardView {
                 "Lucide.Cpu",
                 self.snapshot.cpu_temp_c,
                 self.snapshot.cpu_power_watts,
-                self.snapshot.cpu_rpm,
+                self.snapshot.cpu_clock_mhz,
+                true,
                 1,
                 7,
-                2,
+                9,
                 ctx,
                 now,
             )?;
@@ -3764,10 +3799,11 @@ impl NativeView for DashboardView {
                 "Lucide.CircuitBoard",
                 self.snapshot.gpu_temp_c,
                 self.snapshot.gpu_power_watts,
-                self.snapshot.gpu_rpm,
+                self.snapshot.gpu_clock_mhz,
+                false,
                 3,
                 8,
-                4,
+                10,
                 ctx,
                 now,
             )?;
@@ -5618,9 +5654,11 @@ mod tests {
         let view = DashboardView::new(DashboardSnapshot {
             cpu_temp_c: Some(52.0),
             cpu_power_watts: Some(18.4),
+            cpu_clock_mhz: Some(3850),
             cpu_rpm: Some(1810),
             gpu_temp_c: None,
             gpu_power_watts: None,
+            gpu_clock_mhz: None,
             gpu_rpm: Some(1855),
             ..Default::default()
         });
@@ -5629,13 +5667,26 @@ mod tests {
             frame
                 .find_control("Dashboard.CpuTelemetry")
                 .and_then(|c| c.value.as_deref()),
-            Some("CPU: 52 °C • 18.4 W • 1810 RPM")
+            Some("CPU: 52 °C • 18.4 W • 3.85 GHz")
         );
         assert_eq!(
             frame
                 .find_control("Dashboard.GpuTelemetry")
                 .and_then(|c| c.value.as_deref()),
-            Some("GPU: — • — • 1855 RPM")
+            Some("GPU: — • — • —")
+        );
+        let awake_gpu = DashboardView::new(DashboardSnapshot {
+            gpu_temp_c: Some(64.0),
+            gpu_power_watts: Some(55.0),
+            gpu_clock_mhz: Some(1650),
+            ..Default::default()
+        });
+        assert_eq!(
+            awake_gpu
+                .build_frame(&ctx, 900.0)
+                .find_control("Dashboard.GpuTelemetry")
+                .and_then(|c| c.value.as_deref()),
+            Some("GPU: 64 °C • 55.0 W • 1650 MHz")
         );
     }
 

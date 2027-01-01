@@ -250,6 +250,20 @@ impl HardwareSimulator {
                 } else {
                     TelemetrySample::unavailable(now_ns)
                 },
+                active_clock_mhz: if partial {
+                    TelemetrySample::unavailable(now_ns)
+                } else {
+                    TelemetrySample::fresh(
+                        match self.power_mode {
+                            PowerMode::Eco => 1800,
+                            PowerMode::Quiet => 2400,
+                            PowerMode::Balanced => 3450,
+                            PowerMode::Performance => 4150,
+                            PowerMode::Turbo => 4500,
+                        },
+                        now_ns,
+                    )
+                },
                 tj_max_celsius: TelemetrySample::fresh(105, now_ns),
                 effective_thermal_limit_celsius: TelemetrySample::fresh(95, now_ns),
                 throttle_reasons: TelemetrySample::fresh(0, now_ns),
