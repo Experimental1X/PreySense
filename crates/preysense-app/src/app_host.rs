@@ -2115,6 +2115,8 @@ pub struct AppRuntimeCore {
     /// GPU tile action deferred until the in-flight passive readout finishes.
     pending_gpu_request: Option<PendingGpuRequest>,
     pending_gpu_tile: Option<GpuModeTile>,
+    cached_legacy_mode_fallback_active: bool,
+    cached_complete_custom_fan_authority: bool,
     gpu_cancel: Arc<AtomicBool>,
     gpu_readout: Option<preysense_core::gpu_switch::GpuDisplayReadout>,
     /// Last DDS selection reported by NVIDIA; kept while the dGPU sleeps.
@@ -2422,6 +2424,8 @@ impl AppRuntimeCore {
             gpu_job: None,
             pending_gpu_request: None,
             pending_gpu_tile: None,
+            cached_legacy_mode_fallback_active: false,
+            cached_complete_custom_fan_authority: false,
             gpu_cancel: Arc::new(AtomicBool::new(false)),
             gpu_readout: None,
             last_dds_status: None,
@@ -3374,13 +3378,29 @@ impl AppRuntimeCore {
         let _ = self.sync_telemetry_demand();
     }
 
+    fn refresh_cached_runtime_flags(&mut self) {
+        if let HardwareBackendSlot::Production { runtime, .. } = &self.backend
+            && let Some(rt) = runtime.try_get()
+        {
+            self.cached_legacy_mode_fallback_active = rt.is_legacy_mode_fallback_active();
+            self.cached_complete_custom_fan_authority = rt.has_complete_custom_fan_authority();
+            if self.cool_boost_supported.is_none() {
+                self.cool_boost_supported =
+                    Some(rt.coordinator().backend().config().cool_boost_supported);
+            }
+        }
+    }
+
     pub(super) fn is_legacy_turbo_fans_owned(&self) -> bool {
         self.state.active_mode == PowerMode::Turbo
-            && matches!(
-                &self.backend,
-                HardwareBackendSlot::Production { runtime, .. }
-                    if runtime.is_legacy_mode_fallback_active()
-            )
+            && match &self.backend {
+                HardwareBackendSlot::Production { runtime, .. } => runtime
+                    .try_get()
+                    .map_or(self.cached_legacy_mode_fallback_active, |rt| {
+                        rt.is_legacy_mode_fallback_active()
+                    }),
+                HardwareBackendSlot::Simulator(_) => false,
+            }
     }
 
     fn apply_active_fan_profile(&mut self) {
@@ -8472,6 +8492,7 @@ impl AppRuntimeCore {
         let cfg = self.store.shared_snapshot();
         match surface {
             WindowSurfaceId::Dashboard => {
+                self.refresh_cached_runtime_flags();
                 if self.windows.mode_settings.as_ref().is_some_and(|w| {
                     w.is_visible() && w.with_view(|v| v.selected_mode() != self.state.active_mode)
                 }) || self.windows.dashboard.as_ref().is_some_and(|d| {
@@ -8485,15 +8506,14 @@ impl AppRuntimeCore {
                 }
                 if let Some(dash) = self.windows.dashboard.as_ref() {
                     let coolboost_supported = match &self.backend {
-                        HardwareBackendSlot::Production { runtime, .. } => {
-                            self.cool_boost_supported.unwrap_or_else(|| {
-                                runtime
-                                    .coordinator()
-                                    .backend()
-                                    .config()
-                                    .cool_boost_supported
+                        HardwareBackendSlot::Production { runtime, .. } => self
+                            .cool_boost_supported
+                            .or_else(|| {
+                                runtime.try_get().map(|rt| {
+                                    rt.coordinator().backend().config().cool_boost_supported
+                                })
                             })
-                        }
+                            .unwrap_or(true),
                         HardwareBackendSlot::Simulator(_) => true,
                     };
                     let coolboost_enabled = self
@@ -8512,12 +8532,7 @@ impl AppRuntimeCore {
                         .profiles
                         .mode(mode_config_key(self.state.active_mode))
                         .fan;
-                    let legacy_turbo_fans_owned = self.state.active_mode == PowerMode::Turbo
-                        && matches!(
-                            &self.backend,
-                            HardwareBackendSlot::Production { runtime, .. }
-                                if runtime.is_legacy_mode_fallback_active()
-                        );
+                    let legacy_turbo_fans_owned = self.is_legacy_turbo_fans_owned();
                     let fan_mode = if legacy_turbo_fans_owned {
                         preysense_contracts::FanControlMode::Max
                     } else {
@@ -8943,15 +8958,14 @@ impl AppRuntimeCore {
                 let hyst = cfg.profiles.hysteresis_celsius;
                 let response = cfg.profiles.software_response_mode as u8;
                 let supports_coolboost = match &self.backend {
-                    HardwareBackendSlot::Production { runtime, .. } => {
-                        self.cool_boost_supported.unwrap_or_else(|| {
+                    HardwareBackendSlot::Production { runtime, .. } => self
+                        .cool_boost_supported
+                        .or_else(|| {
                             runtime
-                                .coordinator()
-                                .backend()
-                                .config()
-                                .cool_boost_supported
+                                .try_get()
+                                .map(|rt| rt.coordinator().backend().config().cool_boost_supported)
                         })
-                    }
+                        .unwrap_or(true),
                     HardwareBackendSlot::Simulator(_) => true,
                 };
                 let (supports_software, supports_native_ec) = match &mut self.backend {
@@ -9012,11 +9026,14 @@ impl AppRuntimeCore {
                 let active_mode = self.tuning_selected_mode.unwrap_or(self.state.active_mode);
                 let fan = &cfg.profiles.mode(mode_config_key(active_mode)).fan;
                 let legacy_turbo_fans_owned = active_mode == PowerMode::Turbo
-                    && matches!(
-                        &self.backend,
-                        HardwareBackendSlot::Production { runtime, .. }
-                            if runtime.is_legacy_mode_fallback_active()
-                    );
+                    && match &self.backend {
+                        HardwareBackendSlot::Production { runtime, .. } => runtime
+                            .try_get()
+                            .map_or(self.cached_legacy_mode_fallback_active, |rt| {
+                                rt.is_legacy_mode_fallback_active()
+                            }),
+                        HardwareBackendSlot::Simulator(_) => false,
+                    };
                 let fan_mode = if legacy_turbo_fans_owned {
                     preysense_contracts::FanControlMode::Max
                 } else {
@@ -9031,15 +9048,14 @@ impl AppRuntimeCore {
                 let cpu_boost = fan.wmi_cpu_boost_percent.as_option().copied();
                 let gpu_boost = fan.wmi_gpu_boost_percent.as_option().copied();
                 let supports_coolboost = match &self.backend {
-                    HardwareBackendSlot::Production { runtime, .. } => {
-                        self.cool_boost_supported.unwrap_or_else(|| {
+                    HardwareBackendSlot::Production { runtime, .. } => self
+                        .cool_boost_supported
+                        .or_else(|| {
                             runtime
-                                .coordinator()
-                                .backend()
-                                .config()
-                                .cool_boost_supported
+                                .try_get()
+                                .map(|rt| rt.coordinator().backend().config().cool_boost_supported)
                         })
-                    }
+                        .unwrap_or(true),
                     HardwareBackendSlot::Simulator(_) => true,
                 };
                 let (factory_tables, factory_caps, rom_curves) = match &mut self.backend {
@@ -10026,9 +10042,11 @@ impl AppRuntimeCore {
                     let (_, method, _, profile, cpu_boost, gpu_boost) =
                         self.build_active_fan_profile_spec(active_mode);
                     let has_curve_authority = match &self.backend {
-                        HardwareBackendSlot::Production { runtime, .. } => {
-                            runtime.has_complete_custom_fan_authority()
-                        }
+                        HardwareBackendSlot::Production { runtime, .. } => runtime
+                            .try_get()
+                            .map_or(self.cached_complete_custom_fan_authority, |rt| {
+                                rt.has_complete_custom_fan_authority()
+                            }),
                         HardwareBackendSlot::Simulator(_) => false,
                     };
                     let has_saved_curve = match method {
@@ -11474,9 +11492,11 @@ impl AppRuntimeCore {
                     let (_, method, _, profile, _, _) =
                         self.build_active_fan_profile_spec(target_mode);
                     let has_curve_authority = match &self.backend {
-                        HardwareBackendSlot::Production { runtime, .. } => {
-                            runtime.has_complete_custom_fan_authority()
-                        }
+                        HardwareBackendSlot::Production { runtime, .. } => runtime
+                            .try_get()
+                            .map_or(self.cached_complete_custom_fan_authority, |rt| {
+                                rt.has_complete_custom_fan_authority()
+                            }),
                         HardwareBackendSlot::Simulator(_) => false,
                     };
                     let has_saved_curve = match method {

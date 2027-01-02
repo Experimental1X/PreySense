@@ -1144,6 +1144,19 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 pub trait BatteryWmiTransport: Send {
     fn read_health_control_status(&mut self) -> BatteryHealthControlReading;
     fn set_battery_health_control(&mut self, args: SetBatteryHealthControlArgs) -> bool;
+    fn set_battery_health_control_detailed(
+        &mut self,
+        args: SetBatteryHealthControlArgs,
+    ) -> Result<(), String> {
+        if self.set_battery_health_control(args) {
+            Ok(())
+        } else {
+            Err(format!(
+                "BatteryControl.SetBatteryHealthControl(uBatteryNo={}, uFunctionMask=0x{:02X}, uFunctionStatus=0x{:02X}, uReservedIn={:?}) returned rejected/false",
+                args.battery_no, args.function_mask, args.function_status, args.reserved_in
+            ))
+        }
+    }
 }
 
 /// Persistence seam mapping to `preysense.json` `Battery` section.
@@ -1234,20 +1247,37 @@ where
         inner.config.write_charge_limit_enabled(mode.is_enabled())
     }
 
-    fn apply_battery_limit_locked(
+    fn apply_battery_limit_locked_detailed(
         inner: &mut BatteryServiceInner<W, C, S>,
         mode: BatteryChargeLimitMode,
-    ) -> bool {
+    ) -> Result<(), String> {
         let reading = inner.wmi.read_health_control_status();
         // Fail closed when persisted calibration state cannot be read.
         let persisted_in_progress = inner.config.read_calibration_in_progress().unwrap_or(true);
         let sleep_guard_active = inner.sleep_guard.is_active();
         if !can_apply_charge_limit(&reading, persisted_in_progress, sleep_guard_active) {
-            return false;
+            return Err(format!(
+                "BatteryControl precheck blocked {:?} update: state={:?}, class_present={}, raw_status={:?}, return_code={:?}, persisted_cal={}, sleep_guard={}, detail={}",
+                mode,
+                reading.state,
+                reading.is_wmi_class_present,
+                reading.raw_status_byte,
+                reading.return_code,
+                persisted_in_progress,
+                sleep_guard_active,
+                reading.detail
+            ));
         }
         inner
             .wmi
-            .set_battery_health_control(build_battery_mode_args(mode))
+            .set_battery_health_control_detailed(build_battery_mode_args(mode))
+    }
+
+    fn apply_battery_limit_locked(
+        inner: &mut BatteryServiceInner<W, C, S>,
+        mode: BatteryChargeLimitMode,
+    ) -> bool {
+        Self::apply_battery_limit_locked_detailed(inner, mode).is_ok()
     }
 
     /// Applies the charge-limit mode to firmware if and only if calibration guards allow it.
@@ -1259,12 +1289,15 @@ where
 
     /// Applies the charge-limit mode to firmware and persists it only if hardware accepted it.
     pub fn set_battery_limit(&self, mode: BatteryChargeLimitMode) -> bool {
+        self.set_battery_limit_detailed(mode).is_ok()
+    }
+
+    /// Applies the charge-limit mode to firmware, returning a byte-level failure reason on error.
+    pub fn set_battery_limit_detailed(&self, mode: BatteryChargeLimitMode) -> Result<(), String> {
         let mut inner = self.lock_inner();
-        let applied = Self::apply_battery_limit_locked(&mut inner, mode);
-        if applied {
-            let _ = inner.config.write_charge_limit_enabled(mode.is_enabled());
-        }
-        applied
+        Self::apply_battery_limit_locked_detailed(&mut inner, mode)?;
+        let _ = inner.config.write_charge_limit_enabled(mode.is_enabled());
+        Ok(())
     }
 
     /// Queries calibration capability from live firmware status.
@@ -1980,5 +2013,49 @@ mod tests {
                 "expected None for 0x{bad:X}"
             );
         }
+    }
+
+    #[test]
+    fn set_battery_limit_detailed_reports_payload_on_reject_and_persists_full_on_accept() {
+        let mut wmi_reject = FakeWmi::new(supported_reading(
+            BatteryHealthControlState::Optimized,
+            0x03,
+        ));
+        wmi_reject.set_result = false;
+        let svc_reject = BatteryService::new(
+            wmi_reject,
+            FakeConfig {
+                charge_limit_enabled: true,
+                ..FakeConfig::default()
+            },
+            FakeSleepGuard::default(),
+        );
+        let err = svc_reject
+            .set_battery_limit_detailed(BatteryChargeLimitMode::Full)
+            .expect_err("rejected WMI write must surface diagnostic detail");
+        assert!(err.contains("uBatteryNo=1"));
+        assert!(err.contains("uFunctionMask=0x01"));
+        assert!(err.contains("uFunctionStatus=0x00"));
+        assert_eq!(
+            svc_reject.get_battery_limit(),
+            BatteryChargeLimitMode::Optimized
+        );
+
+        let wmi_ok = FakeWmi::new(supported_reading(
+            BatteryHealthControlState::Optimized,
+            0x03,
+        ));
+        let svc_ok = BatteryService::new(
+            wmi_ok,
+            FakeConfig {
+                charge_limit_enabled: true,
+                ..FakeConfig::default()
+            },
+            FakeSleepGuard::default(),
+        );
+        svc_ok
+            .set_battery_limit_detailed(BatteryChargeLimitMode::Full)
+            .expect("accepted Full write must succeed");
+        assert_eq!(svc_ok.get_battery_limit(), BatteryChargeLimitMode::Full);
     }
 }

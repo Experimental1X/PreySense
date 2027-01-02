@@ -466,6 +466,18 @@ impl RuntimeSlot {
         self.local.is_some()
     }
 
+    /// Borrows the runtime if it is currently owned locally on the UI thread,
+    /// returning `None` while parked on the `HardwareOwner` worker thread.
+    pub fn try_get(&self) -> Option<&HardwareRuntime> {
+        self.local.as_deref()
+    }
+
+    /// Mutably borrows the runtime if it is currently owned locally on the UI thread,
+    /// returning `None` while parked on the `HardwareOwner` worker thread.
+    pub fn try_get_mut(&mut self) -> Option<&mut HardwareRuntime> {
+        self.local.as_deref_mut()
+    }
+
     pub fn try_resume(&mut self) -> bool {
         if self.local.is_some() {
             return true;
@@ -508,7 +520,11 @@ impl RuntimeSlot {
     pub fn stop(&mut self) {
         if let Some(owner) = self.owner.take() {
             self.failed = owner.shutdown().is_err();
-            self.parked.lock().unwrap_or_else(|e| e.into_inner()).jobs.clear();
+            self.parked
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .jobs
+                .clear();
             self.jobs.clear();
             self.try_resume();
         }
@@ -743,5 +759,27 @@ mod tests {
         assert_eq!(probe.restores.load(Ordering::SeqCst), 1);
         assert!(probe.notifies.load(Ordering::SeqCst) >= 1);
         assert_eq!(owner.call(|_| ()), Err(OwnerError::Stopped));
+    }
+
+    #[test]
+    fn runtime_slot_try_get_returns_none_while_parked_without_panicking() {
+        let (rt, _rx) =
+            preysense_core::hardware_runtime::HardwareRuntimeFactory::open_with_subsystems(
+                Default::default(),
+                Default::default(),
+            );
+        let mut slot = RuntimeSlot::new(Box::new(rt));
+        assert!(slot.is_locally_owned());
+        assert!(slot.try_get().is_some());
+        assert!(slot.try_get_mut().is_some());
+
+        slot.park(false);
+        assert!(!slot.is_locally_owned());
+        assert!(slot.try_get().is_none());
+        assert!(slot.try_get_mut().is_none());
+
+        assert!(slot.try_resume());
+        assert!(slot.is_locally_owned());
+        assert!(slot.try_get().is_some());
     }
 }

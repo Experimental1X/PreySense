@@ -1139,9 +1139,29 @@ impl BatteryWmiTransport for WmiBatteryTransport {
     }
 
     fn set_battery_health_control(&mut self, args: SetBatteryHealthControlArgs) -> bool {
-        let Ok(Some(object_path)) = self.discover_object_path() else {
-            self.invalidate_cache();
-            return false;
+        self.set_battery_health_control_detailed(args).is_ok()
+    }
+
+    fn set_battery_health_control_detailed(
+        &mut self,
+        args: SetBatteryHealthControlArgs,
+    ) -> Result<(), String> {
+        let object_path = match self.discover_object_path() {
+            Ok(Some(path)) => path,
+            Ok(None) => {
+                self.invalidate_cache();
+                return Err(format!(
+                    "SetBatteryHealthControl(uBatteryNo={}, uFunctionMask=0x{:02X}, uFunctionStatus=0x{:02X}, uReservedIn={:?}) aborted: BatteryControl WMI class not found.",
+                    args.battery_no, args.function_mask, args.function_status, args.reserved_in
+                ));
+            }
+            Err(err) => {
+                self.invalidate_cache();
+                return Err(format!(
+                    "SetBatteryHealthControl(uBatteryNo={}, uFunctionMask=0x{:02X}, uFunctionStatus=0x{:02X}, uReservedIn={:?}) discovery failed: {err}",
+                    args.battery_no, args.function_mask, args.function_status, args.reserved_in
+                ));
+            }
         };
         let inputs = [
             ("uBatteryNo", WmiValue::U8(args.battery_no)),
@@ -1152,18 +1172,35 @@ impl BatteryWmiTransport for WmiBatteryTransport {
                 WmiValue::ByteArray(args.reserved_in.to_vec()),
             ),
         ];
-        let Ok(session) = self.ensure_session() else {
-            self.invalidate_cache();
-            return false;
+        let session = match self.ensure_session() {
+            Ok(s) => s,
+            Err(err) => {
+                self.invalidate_cache();
+                return Err(format!(
+                    "SetBatteryHealthControl(uBatteryNo={}, uFunctionMask=0x{:02X}, uFunctionStatus=0x{:02X}, uReservedIn={:?}) WMI session failed: {err}",
+                    args.battery_no, args.function_mask, args.function_status, args.reserved_in
+                ));
+            }
         };
         match session.exec_method(&object_path, METHOD_SET_HEALTH_CONTROL, &inputs) {
-            Ok(out) => is_battery_mode_accepted(
-                read_prop_ci(&out, "uReturn"),
-                read_prop_ci(&out, "ReturnValue"),
-            ),
-            Err(_) => {
+            Ok(out) => {
+                let u_ret = read_prop_ci(&out, "uReturn");
+                let ret_val = read_prop_ci(&out, "ReturnValue");
+                if is_battery_mode_accepted(u_ret, ret_val) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "SetBatteryHealthControl(uBatteryNo={}, uFunctionMask=0x{:02X}, uFunctionStatus=0x{:02X}, uReservedIn={:?}) rejected by firmware: uReturn={u_ret:?}, ReturnValue={ret_val:?}",
+                        args.battery_no, args.function_mask, args.function_status, args.reserved_in
+                    ))
+                }
+            }
+            Err(err) => {
                 self.invalidate_cache();
-                false
+                Err(format!(
+                    "SetBatteryHealthControl(uBatteryNo={}, uFunctionMask=0x{:02X}, uFunctionStatus=0x{:02X}, uReservedIn={:?}) WMI exec_method failed: {err}",
+                    args.battery_no, args.function_mask, args.function_status, args.reserved_in
+                ))
             }
         }
     }

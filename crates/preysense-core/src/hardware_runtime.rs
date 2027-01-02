@@ -957,6 +957,12 @@ impl BatteryWmiTransport for BoxBatteryWmiTransport {
     fn set_battery_health_control(&mut self, args: SetBatteryHealthControlArgs) -> bool {
         self.0.set_battery_health_control(args)
     }
+    fn set_battery_health_control_detailed(
+        &mut self,
+        args: SetBatteryHealthControlArgs,
+    ) -> Result<(), String> {
+        self.0.set_battery_health_control_detailed(args)
+    }
 }
 
 /// Boxed wrapper for [`BatteryConfigStore`].
@@ -3105,16 +3111,17 @@ impl ProductionHardwareBackend {
         } else {
             BatteryChargeLimitMode::Full
         };
-        let ok = svc.set_battery_limit(mode);
+        let res = svc.set_battery_limit_detailed(mode);
         let now_ms = self.monotonic_ms();
-        if ok {
-            permit.complete_ok(now_ms);
-            Ok(enabled)
-        } else {
-            permit.complete_err(now_ms);
-            Err(HardwareBackendError::Failed(
-                "BatteryControl rejected charge-limit update.".to_owned(),
-            ))
+        match res {
+            Ok(()) => {
+                permit.complete_ok(now_ms);
+                Ok(enabled)
+            }
+            Err(detail) => {
+                permit.complete_err(now_ms);
+                Err(HardwareBackendError::Failed(detail))
+            }
         }
     }
 
