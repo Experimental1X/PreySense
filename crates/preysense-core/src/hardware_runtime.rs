@@ -6859,28 +6859,32 @@ impl ProductionHardwareBackend {
         };
 
         // 7. Battery charge limit, health, power, and calibration status (strictly read-only).
-        let battery_limit_percent = self
-            .battery_charge_limit_mode()
-            .map(|m| if m.is_enabled() { 80 } else { 100 })
-            .or(input.configured_battery_limit_percent)
-            .unwrap_or(100);
-
-        let (battery_calibration_state, battery_calibration_function_mask) = if wmi_alive
-            && let Some(svc) = self.subsystems.battery_service.as_ref()
-            && let Ok(wmi_permit) = self.wmi_lane.acquire(self.config.clock.as_ref())
-        {
-            let (reading, _cap) = self.read_calibration_capability(svc);
-            if reading.state == BatteryHealthControlState::TemporarilyInaccessible {
-                wmi_permit.complete_err(self.monotonic_ms());
+        let (battery_calibration_state, battery_calibration_function_mask, charge_limit_supported) =
+            if wmi_alive
+                && let Some(svc) = self.subsystems.battery_service.as_ref()
+                && let Ok(wmi_permit) = self.wmi_lane.acquire(self.config.clock.as_ref())
+            {
+                let (reading, _cap) = self.read_calibration_capability(svc);
+                if reading.state == BatteryHealthControlState::TemporarilyInaccessible {
+                    wmi_permit.complete_err(self.monotonic_ms());
+                } else {
+                    wmi_permit.complete_ok(self.monotonic_ms());
+                }
+                (
+                    Some(format_calibration_state(reading.state)),
+                    reading.function_list_mask,
+                    Some(reading.is_charge_limit_supported()),
+                )
             } else {
-                wmi_permit.complete_ok(self.monotonic_ms());
-            }
-            (
-                Some(format_calibration_state(reading.state)),
-                reading.function_list_mask,
-            )
+                (None, None, None)
+            };
+
+        let battery_limit_percent = if charge_limit_supported == Some(false) {
+            None
         } else {
-            (None, None)
+            self.battery_charge_limit_mode()
+                .map(|m| if m.is_enabled() { 80 } else { 100 })
+                .or(input.configured_battery_limit_percent)
         };
 
         let mut design_mwh = input.battery_design_mwh;
@@ -7205,6 +7209,21 @@ impl ProductionHardwareBackend {
             wmi_permit.complete_ok(self.monotonic_ms());
         }
         Some((reading.function_list_mask.unwrap_or(0), cap.runtime_state))
+    }
+
+    /// Queries live `BatteryControl` charge-limit support on demand (`uReturn == 0` and bit `0x01`).
+    pub fn battery_charge_limit_supported(&self) -> Option<bool> {
+        let svc = self.subsystems.battery_service.as_ref()?;
+        let Ok(wmi_permit) = self.wmi_lane.acquire(self.config.clock.as_ref()) else {
+            return Some(false);
+        };
+        let (reading, _cap) = self.read_calibration_capability(svc);
+        if reading.state == BatteryHealthControlState::TemporarilyInaccessible {
+            wmi_permit.complete_err(self.monotonic_ms());
+        } else {
+            wmi_permit.complete_ok(self.monotonic_ms());
+        }
+        Some(reading.is_charge_limit_supported())
     }
 
     /// Captures live pre-game global tuning state for `GameSessionCoordinator` without
@@ -10317,6 +10336,10 @@ impl HardwareRuntime {
         &self,
     ) -> Option<(u8, preysense_contracts::RuntimeCapabilityState)> {
         self.coordinator.backend().battery_calibration_status()
+    }
+
+    pub fn battery_charge_limit_supported(&self) -> Option<bool> {
+        self.coordinator.backend().battery_charge_limit_supported()
     }
 
     /// Collects a complete, strictly read-only [`crate::diagnostics::HardwareDiagnosticsReport`]

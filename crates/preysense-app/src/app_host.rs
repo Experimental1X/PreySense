@@ -2036,6 +2036,7 @@ pub struct AppRuntimeCore {
     last_battery_details: Option<LiveBatteryDetails>,
     last_battery_ec: Option<CachedBatteryEc>,
     last_battery_cal_status: Option<(u8, RuntimeCapabilityState)>,
+    last_battery_charge_limit_supported: Option<bool>,
     battery_calibration_active: bool,
     next_battery_details_poll: Option<Instant>,
     last_telemetry_poll: Option<Instant>,
@@ -2347,6 +2348,7 @@ impl AppRuntimeCore {
             last_battery_details: None,
             last_battery_ec: None,
             last_battery_cal_status: None,
+            last_battery_charge_limit_supported: None,
             battery_calibration_active: false,
             next_battery_details_poll: None,
             last_telemetry_poll: None,
@@ -3921,7 +3923,9 @@ impl AppRuntimeCore {
                     ec_reported_brightness,
                     ec_backlight_enabled,
                     ec_timeout_seconds,
-                    configured_battery_limit_percent: Some(battery_charge_limit_percent),
+                    configured_battery_limit_percent: self
+                        .is_battery_charge_limit_available()
+                        .then_some(battery_charge_limit_percent),
                     battery_design_mwh: bat_d
                         .and_then(|d| d.design_mwh.and_then(|v| i32::try_from(v).ok())),
                     battery_full_charge_mwh: bat_d
@@ -4098,7 +4102,9 @@ impl AppRuntimeCore {
                 };
                 let battery_ac = BatteryAcDiagnosticsSection {
                     configured_adapter_limit_watts,
-                    battery_charge_limit_percent: Some(battery_charge_limit_percent),
+                    battery_charge_limit_percent: self
+                        .is_battery_charge_limit_available()
+                        .then_some(battery_charge_limit_percent),
                     design_capacity_mwh: bat_d
                         .and_then(|d| d.design_mwh.and_then(|v| i32::try_from(v).ok())),
                     full_charge_capacity_mwh: bat_d
@@ -4804,20 +4810,44 @@ impl AppRuntimeCore {
     }
 
     fn refresh_battery_calibration_cache(&mut self) {
-        self.last_battery_cal_status = match &self.backend {
-            HardwareBackendSlot::Production { runtime, .. } => Some(
-                runtime
-                    .battery_calibration_status()
-                    .unwrap_or((0, RuntimeCapabilityState::Unavailable)),
-            ),
-            HardwareBackendSlot::Simulator(sim) => {
-                if sim.scenario != SimulatorScenario::UnsupportedLaptop {
-                    Some((0x02, RuntimeCapabilityState::Available))
-                } else {
-                    Some((0, RuntimeCapabilityState::Unavailable))
+        match &self.backend {
+            HardwareBackendSlot::Production { runtime, .. } => {
+                if let Some(rt) = runtime.try_get() {
+                    self.last_battery_cal_status = Some(
+                        rt.battery_calibration_status()
+                            .unwrap_or((0, RuntimeCapabilityState::Unavailable)),
+                    );
+                    self.last_battery_charge_limit_supported =
+                        Some(rt.battery_charge_limit_supported().unwrap_or(false));
                 }
             }
-        };
+            HardwareBackendSlot::Simulator(sim) => {
+                if sim.scenario != SimulatorScenario::UnsupportedLaptop {
+                    self.last_battery_cal_status = Some((0x03, RuntimeCapabilityState::Available));
+                    self.last_battery_charge_limit_supported = Some(self.has_live_battery());
+                } else {
+                    self.last_battery_cal_status = Some((0, RuntimeCapabilityState::Unavailable));
+                    self.last_battery_charge_limit_supported = Some(false);
+                }
+            }
+        }
+    }
+
+    fn is_battery_charge_limit_available(&self) -> bool {
+        if let Some(supported) = self.last_battery_charge_limit_supported {
+            return supported;
+        }
+        match &self.backend {
+            HardwareBackendSlot::Simulator(sim) => {
+                sim.scenario != SimulatorScenario::UnsupportedLaptop && self.has_live_battery()
+            }
+            HardwareBackendSlot::Production { .. } => matches!(
+                self.last_battery_cal_status,
+                Some((mask, state))
+                    if state != RuntimeCapabilityState::Unavailable
+                        && (mask & preysense_core::battery::BATTERY_CHARGE_LIMIT_FUNCTION_MASK) != 0
+            ),
+        }
     }
 
     fn current_firmware_fingerprint(&self) -> Option<String> {
@@ -8520,14 +8550,11 @@ impl AppRuntimeCore {
                         .pending_cool_boost
                         .or_else(|| cfg.profiles.cool_boost_enabled.as_option().copied())
                         .unwrap_or(false);
-                    let charge_limit_available = self.has_live_battery()
-                        || matches!(
-                            self.last_battery_cal_status,
-                            Some((_, state)) if state != RuntimeCapabilityState::Unavailable
-                        );
-                    let charge_limit_enabled = self
-                        .pending_charge_limit
-                        .unwrap_or(cfg.battery.charge_limit_enabled);
+                    let charge_limit_available = self.is_battery_charge_limit_available();
+                    let charge_limit_enabled = charge_limit_available
+                        && self
+                            .pending_charge_limit
+                            .unwrap_or(cfg.battery.charge_limit_enabled);
                     let fan = &cfg
                         .profiles
                         .mode(mode_config_key(self.state.active_mode))
@@ -9514,11 +9541,11 @@ impl AppRuntimeCore {
         &self,
         cfg: &preysense_config::schema::PreySenseConfigV5,
     ) -> SettingsSnapshot {
-        let charge_limit_available = self.has_live_battery()
-            || matches!(
-                self.last_battery_cal_status,
-                Some((_, state)) if state != RuntimeCapabilityState::Unavailable
-            );
+        let charge_limit_available = self.is_battery_charge_limit_available();
+        let charge_limit_enabled = charge_limit_available
+            && self
+                .pending_charge_limit
+                .unwrap_or(cfg.battery.charge_limit_enabled);
         SettingsSnapshot {
             run_on_startup: self.run_on_startup,
             can_change_run_on_startup: !cfg!(feature = "experimental"),
@@ -9538,9 +9565,7 @@ impl AppRuntimeCore {
                 .pending_lcd_overdrive
                 .unwrap_or(cfg.display.lcd_overdrive_enabled),
             battery_charge_limit_available: charge_limit_available,
-            battery_charge_limit_enabled: self
-                .pending_charge_limit
-                .unwrap_or(cfg.battery.charge_limit_enabled),
+            battery_charge_limit_enabled: charge_limit_enabled,
             can_change_battery_charge_limit: charge_limit_available,
             debug_logging_enabled: cfg.general.debug_logging,
         }
@@ -18743,9 +18768,25 @@ mod tests {
         let report = core.build_diagnostics_report();
         assert_eq!(report.gpu_display.current_gpu_mode.as_deref(), Some("dGPU"));
 
-        core.last_battery_cal_status = Some((0x02, RuntimeCapabilityState::Available));
+        core.last_battery_cal_status = Some((0x03, RuntimeCapabilityState::Available));
         let snap = core.build_settings_snapshot(&core.store.shared_snapshot());
         assert!(snap.battery_charge_limit_available);
+
+        // When firmware reports BatteryControl unsupported (e.g. uReturn=1), even a live battery
+        // and persisted 80% config must report unavailable + disabled (never stuck on 80%).
+        let _ = core
+            .store
+            .update(|cfg| cfg.battery.charge_limit_enabled = true);
+        core.last_battery_charge_limit_supported = Some(false);
+        let unsupported_snap = core.build_settings_snapshot(&core.store.shared_snapshot());
+        assert!(!unsupported_snap.battery_charge_limit_available);
+        assert!(!unsupported_snap.battery_charge_limit_enabled);
+        let unsupported_diag = core.build_diagnostics_report();
+        assert_eq!(
+            unsupported_diag.battery_ac.battery_charge_limit_percent,
+            None
+        );
+        core.last_battery_charge_limit_supported = None;
 
         // Switching to Turbo syncs Scenario's embedded TuningWorkspace & FanCurveView immediately.
         core.open_window(WindowSurfaceId::Dashboard);

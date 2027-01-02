@@ -723,6 +723,22 @@ impl BatteryHealthControlReading {
         }
     }
 
+    /// True when `GetBatteryHealthControlStatus` succeeded (`uReturn == 0`) and
+    /// `uFunctionList` advertises bit 0 (`0x01`) for charge-limit control.
+    pub const fn is_charge_limit_supported(&self) -> bool {
+        self.return_code.is_none_or(|code| code == 0)
+            && matches!(
+                self.state,
+                BatteryHealthControlState::Full
+                    | BatteryHealthControlState::Optimized
+                    | BatteryHealthControlState::Calibration
+            )
+            && match self.function_list_mask {
+                Some(mask) => (mask & BATTERY_CHARGE_LIMIT_FUNCTION_MASK) != 0,
+                None => false,
+            }
+    }
+
     pub fn unsupported(is_wmi_class_present: bool, detail: impl Into<String>) -> Self {
         Self {
             state: BatteryHealthControlState::Unsupported,
@@ -2057,5 +2073,30 @@ mod tests {
             .set_battery_limit_detailed(BatteryChargeLimitMode::Full)
             .expect("accepted Full write must succeed");
         assert_eq!(svc_ok.get_battery_limit(), BatteryChargeLimitMode::Full);
+    }
+
+    #[test]
+    fn decode_health_control_status_nonzero_return_disables_charge_limit_support() {
+        let unsupported = decode_health_control_status(
+            &BatteryWmiValue::Null,
+            &BatteryWmiValue::U32(1),
+            &BatteryWmiValue::Null,
+            true,
+            &BatteryWmiValue::Null,
+        );
+        assert!(unsupported.is_wmi_class_present);
+        assert_eq!(unsupported.state, BatteryHealthControlState::Unknown);
+        assert_eq!(unsupported.raw_status_byte, None);
+        assert_eq!(unsupported.return_code, Some(1));
+        assert!(!unsupported.is_charge_limit_supported());
+
+        let supported = decode_health_control_status(
+            &BatteryWmiValue::U8(1),
+            &BatteryWmiValue::U32(0),
+            &BatteryWmiValue::Null,
+            true,
+            &BatteryWmiValue::U8(0x03),
+        );
+        assert!(supported.is_charge_limit_supported());
     }
 }

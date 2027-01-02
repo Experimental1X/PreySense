@@ -789,12 +789,12 @@ impl DiagnosticsWindowView {
                         format!("{w} W"),
                     ));
                 }
-                if let Some(p) = b.battery_charge_limit_percent {
-                    rows.push((
-                        ctx.tr(StringKey::Battery_Charge_Limit).to_string(),
-                        format!("{p}%"),
-                    ));
-                }
+                rows.push((
+                    ctx.tr(StringKey::Battery_Charge_Limit).to_string(),
+                    b.battery_charge_limit_percent
+                        .map(|p| format!("{p}%"))
+                        .unwrap_or_else(|| "Unsupported".to_string()),
+                ));
                 if b.design_capacity_mwh.is_some() || b.full_charge_capacity_mwh.is_some() {
                     let fmt_wh = |mwh: Option<i32>| {
                         mwh.map(|v| format!("{:.1} Wh", v as f64 / 1000.0))
