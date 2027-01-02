@@ -861,8 +861,6 @@ impl DashboardView {
         let gpu_changed = snapshot.active_gpu_tile != self.last_gpu_tile;
         let prev_coolboost = self.snapshot.coolboost_enabled;
         let next_coolboost = snapshot.coolboost_enabled;
-        let prev_limit = self.snapshot.battery_charge_limit_enabled;
-        let next_limit = snapshot.battery_charge_limit_enabled;
         if mode_changed {
             self.last_mode = snapshot.active_mode;
         }
@@ -884,10 +882,6 @@ impl DashboardView {
                 next_coolboost,
                 now,
             );
-        }
-        if prev_limit != next_limit {
-            self.motion
-                .trigger_switch_progress(NODE_BATTERY_LIMIT_SW, prev_limit, next_limit, now);
         }
         self.record_monitoring_sample(now, false);
         self.sync_odometer(now);

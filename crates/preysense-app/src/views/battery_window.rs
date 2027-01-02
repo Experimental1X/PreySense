@@ -15,7 +15,7 @@ use preysense_contracts::{PowerMode, PowerSourceKind, RuntimeCapabilityState, Te
 use preysense_i18n::{EM_DASH, StringKey};
 use preysense_ui::controls::{
     BatteryMeterState, Button, CollapsibleSection, DropdownPopup, InteractionState, OdometerState,
-    RectangularSwitch, ScrollViewState, SettingDropdownRow, SettingSliderRow, SettingSwitchRow,
+    ScrollViewState, SettingDropdownRow, SettingSliderRow,
 };
 use preysense_ui::dpi::{DipPoint, DipRect, DipSize};
 use preysense_ui::motion::{AnimatedProperty, MotionEngine, TrackKey};
@@ -985,7 +985,7 @@ impl BatteryWindowView {
                 (DipRect::ZERO, DipRect::ZERO)
             };
             y += mgmt_h + gap;
-            (Some(mc), cl_r, mode_r, uh_r, ut_r)
+            (Some(mc), mode_r, uh_r, ut_r)
         } else {
             (None, DipRect::ZERO, DipRect::ZERO, DipRect::ZERO)
         };
