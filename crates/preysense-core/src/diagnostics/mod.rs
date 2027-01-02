@@ -1655,7 +1655,7 @@ fn build_battery_ac_section(
         factory_adapter_watts: adapter_profile.map(|p| p.factory_default_watts),
         configured_adapter_limit_watts: ctx.configured_adapter_limit_watts,
         raw_actp_code: ec.raw_actp_code,
-        battery_charge_limit_percent: Some(battery_limit_percent),
+        battery_charge_limit_percent: (battery_limit_percent > 0).then_some(battery_limit_percent),
         design_capacity_mwh: design_mwh,
         full_charge_capacity_mwh: full_mwh,
         battery_health_percent: health_pct,
@@ -2248,7 +2248,10 @@ pub fn format_diagnostics_markdown(report: &HardwareDiagnosticsReport) -> String
     if !cpu.factory_mode_limits.is_empty() {
         out.push_str("#### Factory Mode Limits\n");
         let has_tau = !cpu.factory_mode_tau_seconds.is_empty();
-        let has_gpu = cpu.factory_mode_limits.iter().any(|m| m.gpu_watts.is_some());
+        let has_gpu = cpu
+            .factory_mode_limits
+            .iter()
+            .any(|m| m.gpu_watts.is_some());
         let has_prochot = cpu
             .factory_mode_limits
             .iter()

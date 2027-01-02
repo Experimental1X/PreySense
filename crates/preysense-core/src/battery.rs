@@ -726,7 +726,7 @@ impl BatteryHealthControlReading {
     /// True when `GetBatteryHealthControlStatus` succeeded (`uReturn == 0`) and
     /// `uFunctionList` advertises bit 0 (`0x01`) for charge-limit control.
     pub const fn is_charge_limit_supported(&self) -> bool {
-        self.return_code.is_none_or(|code| code == 0)
+        matches!(self.return_code, None | Some(0))
             && matches!(
                 self.state,
                 BatteryHealthControlState::Full

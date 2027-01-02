@@ -6879,12 +6879,13 @@ impl ProductionHardwareBackend {
                 (None, None, None)
             };
 
-        let battery_limit_percent = if charge_limit_supported == Some(false) {
-            None
+        let battery_limit_percent: i32 = if charge_limit_supported == Some(false) {
+            0
         } else {
             self.battery_charge_limit_mode()
                 .map(|m| if m.is_enabled() { 80 } else { 100 })
                 .or(input.configured_battery_limit_percent)
+                .unwrap_or(100)
         };
 
         let mut design_mwh = input.battery_design_mwh;
