@@ -765,7 +765,7 @@ mod tests {
     fn runtime_slot_try_get_returns_none_while_parked_without_panicking() {
         let cfg = preysense_core::hardware_runtime::HardwareRuntimeConfig::new(
             "PH315-52",
-            Arc::new(preysense_core::SystemClock::new()),
+            Arc::new(preysense_contracts::SystemClock::new()),
         );
         let subsystems = preysense_core::hardware_runtime::RuntimeSubsystems::production_lazy(&cfg);
         let (rt, _rx) =
