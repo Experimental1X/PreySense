@@ -3885,6 +3885,9 @@ impl AppRuntimeCore {
             ));
         }
 
+        let configured_battery_limit_percent = self
+            .is_battery_charge_limit_available()
+            .then_some(battery_charge_limit_percent);
         let mut pending_gpu_baseline_persist: Option<(i32, bool)> = None;
         let mut report = match &mut self.backend {
             HardwareBackendSlot::Production { runtime, .. } => {
@@ -3923,9 +3926,7 @@ impl AppRuntimeCore {
                     ec_reported_brightness,
                     ec_backlight_enabled,
                     ec_timeout_seconds,
-                    configured_battery_limit_percent: self
-                        .is_battery_charge_limit_available()
-                        .then_some(battery_charge_limit_percent),
+                    configured_battery_limit_percent,
                     battery_design_mwh: bat_d
                         .and_then(|d| d.design_mwh.and_then(|v| i32::try_from(v).ok())),
                     battery_full_charge_mwh: bat_d
