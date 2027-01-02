@@ -82,7 +82,6 @@ struct SettingsLayout {
     update_freq_row: DipRect,
     hw_card: Option<DipRect>,
     lcd_overdrive_row: Option<DipRect>,
-    battery_charge_limit_row: Option<DipRect>,
     links_card: Option<DipRect>,
     personalization_row: Option<DipRect>,
     hotkeys_row: Option<DipRect>,
@@ -308,9 +307,8 @@ impl SettingsWindowView {
         let app_rel = DipRect::new(pad_x, y, card_w, app_h);
         y += app_h + gap;
 
-        // Card 2: Hardware (LCD Overdrive & Battery 80% Charge Limit, capability-gated)
-        let hw_rows = usize::from(self.snapshot.lcd_overdrive_available)
-            + usize::from(self.snapshot.battery_charge_limit_available);
+        // Card 2: Hardware (LCD Overdrive, capability-gated)
+        let hw_rows = usize::from(self.snapshot.lcd_overdrive_available);
         let hw_rel = if hw_rows > 0 {
             let hw_h =
                 cp * 2.0 + row_h * hw_rows as f32 + row_gap * hw_rows.saturating_sub(1) as f32;
@@ -354,24 +352,16 @@ impl SettingsWindowView {
         ay += row_h + row_gap;
         let update_freq_row = DipRect::new(app_card.x + cp, ay, inner_w, row_h);
 
-        let (hw_card, lcd_overdrive_row, battery_charge_limit_row) = if let Some(hr) = hw_rel {
+        let (hw_card, lcd_overdrive_row) = if let Some(hr) = hw_rel {
             let hc = shift(hr);
-            let mut hy = hc.y + cp;
             let lr = if self.snapshot.lcd_overdrive_available {
-                let r = DipRect::new(hc.x + cp, hy, inner_w, row_h);
-                hy += row_h + row_gap;
-                Some(r)
+                Some(DipRect::new(hc.x + cp, hc.y + cp, inner_w, row_h))
             } else {
                 None
             };
-            let br = if self.snapshot.battery_charge_limit_available {
-                Some(DipRect::new(hc.x + cp, hy, inner_w, row_h))
-            } else {
-                None
-            };
-            (Some(hc), lr, br)
+            (Some(hc), lr)
         } else {
-            (None, None, None)
+            (None, None)
         };
 
         let (links_card, personalization_row, hotkeys_row, diagnostics_row) =
@@ -406,7 +396,6 @@ impl SettingsWindowView {
                 update_freq_row,
                 hw_card,
                 lcd_overdrive_row,
-                battery_charge_limit_row,
                 links_card,
                 personalization_row,
                 hotkeys_row,
@@ -477,17 +466,6 @@ impl NativeView for SettingsWindowView {
                 lcd_r,
                 self.snapshot.lcd_overdrive_enabled,
                 self.snapshot.can_change_lcd_overdrive,
-            ));
-            id += 1;
-        }
-        if let Some(bat_r) = l.battery_charge_limit_row {
-            frame.controls.push(ControlRecord::toggle(
-                id,
-                "Settings.BatteryChargeLimit",
-                ctx.tr(StringKey::Battery_Charge_Limit),
-                bat_r,
-                self.snapshot.battery_charge_limit_enabled,
-                self.snapshot.can_change_battery_charge_limit,
             ));
             id += 1;
         }
@@ -648,31 +626,6 @@ impl NativeView for SettingsWindowView {
                     ctx.locale.code(),
                     &self.motion,
                     hash_control_id("Settings.LcdOverdrive"),
-                )?;
-            }
-            if let Some(bat_r) = l.battery_charge_limit_row {
-                SettingSwitchRow {
-                    title: ctx.tr(StringKey::Battery_Charge_Limit).to_string(),
-                    icon_key: None,
-                    warning_tooltip: None,
-                    switch: RectangularSwitch {
-                        checked: self.snapshot.battery_charge_limit_enabled,
-                        on_text: Some("80%".to_string()),
-                        off_text: Some("100%".to_string()),
-                        state: self.state_for(
-                            "Settings.BatteryChargeLimit",
-                            self.snapshot.can_change_battery_charge_limit,
-                        ),
-                        automation_id: "Settings.BatteryChargeLimit".to_string(),
-                    },
-                }
-                .draw_with_motion(
-                    canvas,
-                    bat_r,
-                    &ctx.theme,
-                    ctx.locale.code(),
-                    &self.motion,
-                    hash_control_id("Settings.BatteryChargeLimit"),
                 )?;
             }
         }
@@ -903,24 +856,6 @@ impl NativeView for SettingsWindowView {
                             checked,
                             on_text: None,
                             off_text: None,
-                            state: next_st,
-                            automation_id: id,
-                        };
-                        sw.animate_interaction(
-                            &mut self.motion,
-                            node_id,
-                            checked,
-                            prev_st,
-                            &ctx.theme,
-                            now,
-                        );
-                    }
-                    "Settings.BatteryChargeLimit" => {
-                        let checked = self.snapshot.battery_charge_limit_enabled;
-                        let sw = RectangularSwitch {
-                            checked,
-                            on_text: Some("80%".to_string()),
-                            off_text: Some("100%".to_string()),
                             state: next_st,
                             automation_id: id,
                         };
@@ -1221,29 +1156,6 @@ impl NativeView for SettingsWindowView {
                 );
                 vec![ViewAction::SetLcdOverdrive(next)]
             }
-            "Settings.BatteryChargeLimit" => {
-                self.initialized = true;
-                let prev = self.snapshot.battery_charge_limit_enabled;
-                let next = !prev;
-                self.snapshot.battery_charge_limit_enabled = next;
-                let st = self.state_for("Settings.BatteryChargeLimit", true);
-                let sw = RectangularSwitch {
-                    checked: next,
-                    on_text: Some("80%".to_string()),
-                    off_text: Some("100%".to_string()),
-                    state: st,
-                    automation_id: "Settings.BatteryChargeLimit".to_string(),
-                };
-                sw.animate_interaction(
-                    &mut self.motion,
-                    hash_control_id("Settings.BatteryChargeLimit"),
-                    prev,
-                    st,
-                    &ctx.theme,
-                    now,
-                );
-                vec![ViewAction::SetBatteryChargeLimit(next)]
-            }
             ids::PERSONALIZATION => {
                 if self.embedded_width_dip.is_some() {
                     vec![ViewAction::SelectSettingsSubTab(
@@ -1496,7 +1408,7 @@ mod tests {
     }
 
     #[test]
-    fn embedded_settings_hides_nav_links_and_exposes_battery_charge_limit() {
+    fn embedded_settings_hides_nav_links_and_omits_battery_charge_limit() {
         let ctx = ViewContext::new(
             WindowSurfaceId::Settings,
             ThemeTokens::default(),
@@ -1513,22 +1425,6 @@ mod tests {
         assert!(frame.find_control(ids::PERSONALIZATION).is_none());
         assert!(frame.find_control(ids::HOTKEYS).is_none());
         assert!(frame.find_control(ids::HARDWARE_DIAGNOSTICS).is_none());
-
-        let limit_rect = frame
-            .find_control("Settings.BatteryChargeLimit")
-            .expect("80% Charge Limit toggle")
-            .rect;
-        let pt = DipPoint::new(limit_rect.center_x(), limit_rect.center_y());
-        let _ = view.handle_pointer_down(pt, MouseButton::Left, &ctx);
-        assert_eq!(
-            view.handle_pointer_up(pt, MouseButton::Left, &ctx),
-            vec![ViewAction::SetBatteryChargeLimit(true)]
-        );
-        // Clicking 100% while 80% is active must dispatch SetBatteryChargeLimit(false).
-        let _ = view.handle_pointer_down(pt, MouseButton::Left, &ctx);
-        assert_eq!(
-            view.handle_pointer_up(pt, MouseButton::Left, &ctx),
-            vec![ViewAction::SetBatteryChargeLimit(false)]
-        );
+        assert!(frame.find_control("Settings.BatteryChargeLimit").is_none());
     }
 }

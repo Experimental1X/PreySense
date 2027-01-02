@@ -79,21 +79,20 @@ pub enum SettingsSubTab {
 }
 
 // PredatorSense 5.0+ obsidian/carbon + mode-reactive palette.
-const V5_BASE_BG: Rgba = Rgba::from_rgb(0x07, 0x09, 0x0E);
+const V5_BASE_BG: Rgba = Rgba::from_rgb(0x07, 0x0A, 0x0F);
 const V5_TOPBAR_BG: Rgba = Rgba::from_rgb(0x0A, 0x0D, 0x15);
 const V5_RAIL_BG: Rgba = Rgba::from_rgb(0x0B, 0x0F, 0x18);
-const V5_CARD_BG: Rgba = Rgba::from_rgb(0x10, 0x15, 0x21);
-const V5_CARD_ELEVATED: Rgba = Rgba::from_rgb(0x15, 0x1C, 0x2B);
+const V5_CARD_BG: Rgba = Rgba::from_rgb(0x0E, 0x13, 0x1B);
+const V5_CARD_ELEVATED: Rgba = Rgba::from_rgb(0x13, 0x1A, 0x24);
 const V5_BORDER: Rgba = Rgba::from_rgb(0x1F, 0x2A, 0x3E);
 const V5_TILE_BG: Rgba = Rgba::from_rgb(0x15, 0x1C, 0x2A);
 const V5_TILE_HOVER: Rgba = Rgba::from_rgb(0x1E, 0x27, 0x3B);
 const V5_TILE_PRESSED: Rgba = Rgba::from_rgb(0x0D, 0x12, 0x1C);
 const V5_TILE_DISABLED: Rgba = Rgba::from_rgb(0x0D, 0x11, 0x19);
-const V5_CYAN: Rgba = Rgba::from_rgb(0x00, 0xD4, 0xFF);
-const V5_TURBO_RED: Rgba = Rgba::from_rgb(0xFF, 0x2A, 0x4B);
-const V5_PERF_PURPLE: Rgba = Rgba::from_rgb(0xA8, 0x55, 0xF7);
+const V5_CYAN: Rgba = Rgba::from_rgb(0x00, 0xD8, 0xFF);
+const V5_TURBO_RED: Rgba = Rgba::from_rgb(0xFF, 0x1E, 0x3C);
 const V5_PERF_AMBER: Rgba = Rgba::from_rgb(0xFF, 0x9F, 0x1C);
-const V5_ECO_GREEN: Rgba = Rgba::from_rgb(0x22, 0xC5, 0x5E);
+const V5_ECO_GREEN: Rgba = Rgba::from_rgb(0x10, 0xE8, 0x9A);
 const V5_QUIET_BLUE: Rgba = Rgba::from_rgb(0x38, 0xBD, 0xF8);
 const V5_TEXT_PRIMARY: Rgba = Rgba::from_rgb(0xF1, 0xF5, 0xF9);
 const V5_TEXT_SECONDARY: Rgba = Rgba::from_rgb(0x94, 0xA3, 0xB8);
@@ -110,7 +109,6 @@ const FAN_MODE_CUSTOM_ID: &str = "Dashboard.Fan.Custom";
 const FAN_CPU_SLIDER_ID: &str = "Dashboard.Fan.CpuBoost";
 const FAN_GPU_SLIDER_ID: &str = "Dashboard.Fan.GpuBoost";
 const COOLBOOST_SW_ID: &str = "Dashboard.Fan.CoolBoost";
-const BATTERY_LIMIT_SW_ID: &str = "Dashboard.BatteryChargeLimit";
 const MONITOR_TAB_TELEMETRY_ID: &str = "Monitor.TabTelemetry";
 const MONITOR_TAB_OVERLAY_ID: &str = "Monitor.TabOverlay";
 const MONITOR_OVERLAY_TOGGLE_ID: &str = "Monitor.OverlayToggle";
@@ -126,7 +124,6 @@ const DASHBOARD_POPUP_NODE_BASE: u64 = 0x1010;
 const NODE_CPU_SLIDER: u64 = 0x10A1;
 const NODE_GPU_SLIDER: u64 = 0x10A2;
 const NODE_COOLBOOST_SW: u64 = 0x10A3;
-const NODE_BATTERY_LIMIT_SW: u64 = 0x10A4;
 const POPUP_KEY_REFRESH: usize = 0;
 const POPUP_KEY_DISPLAY: usize = 1;
 
@@ -145,7 +142,7 @@ fn format_clock_speed(mhz: Option<u32>, prefer_ghz: bool) -> String {
 fn mode_accent(mode: PowerMode) -> Rgba {
     match mode {
         PowerMode::Turbo => V5_TURBO_RED,
-        PowerMode::Performance => V5_PERF_PURPLE,
+        PowerMode::Performance => V5_PERF_AMBER,
         PowerMode::Eco => V5_ECO_GREEN,
         PowerMode::Quiet => V5_QUIET_BLUE,
         PowerMode::Balanced => V5_CYAN,
@@ -446,7 +443,6 @@ struct DashboardLayout {
 
     // Battery bar (Home tab)
     battery_rect: Option<DipRect>,
-    battery_charge_limit_rect: Option<DipRect>,
 
     // Monitoring tab
     monitor_header: Option<DipRect>,
@@ -1292,7 +1288,6 @@ impl DashboardView {
             auto_refresh_rect: None,
             refresh_combo_rect: DipRect::ZERO,
             battery_rect: None,
-            battery_charge_limit_rect: None,
             monitor_header: None,
             monitor_tab_telemetry: None,
             monitor_tab_overlay: None,
@@ -1676,18 +1671,6 @@ impl DashboardView {
         // 4. Battery Status Bar
         let batt_h = 68.0;
         let battery_rect = DipRect::new(body_x, offset_y + ry, body_w, batt_h);
-        let battery_charge_limit_rect = if self.snapshot.battery_charge_limit_available {
-            let toggle_w = 216.0_f32.min((body_w - 420.0).max(150.0));
-            let toggle_x = (battery_rect.x + 205.0).min(battery_rect.right() - 235.0 - toggle_w);
-            Some(DipRect::new(
-                toggle_x.max(battery_rect.x + 175.0),
-                battery_rect.y + 11.0,
-                toggle_w,
-                26.0,
-            ))
-        } else {
-            None
-        };
         ry += batt_h + 12.0;
 
         {
@@ -1744,7 +1727,6 @@ impl DashboardView {
                 auto_refresh_rect,
                 refresh_combo_rect,
                 battery_rect: Some(battery_rect),
-                battery_charge_limit_rect,
                 monitor_header: None,
                 monitor_tab_telemetry: None,
                 monitor_tab_overlay: None,
@@ -1799,25 +1781,48 @@ impl DashboardView {
         border: Rgba,
         top_accent: Option<Rgba>,
     ) -> Result<(), RenderError> {
-        canvas.fill_rounded_rect(rect, 2.5, V5_CARD_BG)?;
-        // Crisp 1.0 DIP 45-degree chamfered outline (angled top-right and bottom-left corners).
-        let c = 9.0_f32.min(rect.width * 0.15).min(rect.height * 0.15);
-        let pts = [
-            DipPoint::new(rect.x, rect.y + 2.5),
-            DipPoint::new(rect.x + 2.5, rect.y),
-            DipPoint::new(rect.right() - c, rect.y),
-            DipPoint::new(rect.right(), rect.y + c),
-            DipPoint::new(rect.right(), rect.bottom() - 2.5),
-            DipPoint::new(rect.right() - 2.5, rect.bottom()),
-            DipPoint::new(rect.x + c, rect.bottom()),
-            DipPoint::new(rect.x, rect.bottom() - c),
-            DipPoint::new(rect.x, rect.y + 2.5),
-        ];
-        canvas.draw_polyline(&pts, border, 1.0, false)?;
+        let c = 10.0_f32.min(rect.width * 0.14).min(rect.height * 0.14);
+        canvas.fill_chamfered_rect(rect, c, V5_CARD_BG)?;
+        // Subtle metallic top-edge sheen.
+        canvas.draw_line(
+            DipPoint::new(rect.x + 1.0, rect.y + 1.0),
+            DipPoint::new((rect.right() - c - 1.0).max(rect.x + 1.0), rect.y + 1.0),
+            Rgba::from_rgba(0xFF, 0xFF, 0xFF, 16),
+            1.0,
+            false,
+        )?;
+        canvas.stroke_chamfered_rect(rect, c, border, 1.0)?;
         if let Some(acc) = top_accent {
-            canvas.fill_rect(
-                DipRect::new(rect.x + 14.0, rect.y, 48.0_f32.min(rect.width * 0.35), 2.5),
-                acc,
+            let bar_w = 52.0_f32.min(rect.width * 0.35);
+            canvas.fill_rect(DipRect::new(rect.x + 14.0, rect.y, bar_w, 2.5), acc)?;
+            // Corner accent ticks (top-left & bottom-right).
+            canvas.draw_line(
+                DipPoint::new(rect.x, rect.y + 8.0),
+                DipPoint::new(rect.x, rect.y),
+                acc.with_alpha(190),
+                1.5,
+                false,
+            )?;
+            canvas.draw_line(
+                DipPoint::new(rect.x, rect.y),
+                DipPoint::new(rect.x + 8.0, rect.y),
+                acc.with_alpha(190),
+                1.5,
+                false,
+            )?;
+            canvas.draw_line(
+                DipPoint::new(rect.right(), rect.bottom() - 8.0),
+                DipPoint::new(rect.right(), rect.bottom()),
+                acc.with_alpha(140),
+                1.5,
+                false,
+            )?;
+            canvas.draw_line(
+                DipPoint::new(rect.right() - 8.0, rect.bottom()),
+                DipPoint::new(rect.right(), rect.bottom()),
+                acc.with_alpha(140),
+                1.5,
+                false,
             )?;
         }
         Ok(())
@@ -1926,8 +1931,41 @@ impl DashboardView {
         } else {
             V5_BORDER
         };
-        canvas.fill_rounded_rect(rect, 4.0, bg)?;
-        canvas.stroke_rounded_rect(rect, 4.0, border, if selected { 1.4 } else { 1.0 })?;
+        let chamfer = 8.0_f32.min(rect.width * 0.18).min(rect.height * 0.18);
+        canvas.fill_chamfered_rect(rect, chamfer, bg)?;
+        if selected && !effective.disabled {
+            let inner = DipRect::new(
+                rect.x + 2.0,
+                rect.y + 2.0,
+                (rect.width - 4.0).max(0.0),
+                (rect.height - 4.0).max(0.0),
+            );
+            canvas.stroke_chamfered_rect(
+                inner,
+                (chamfer - 1.5).max(2.0),
+                accent.with_alpha(64),
+                1.0,
+            )?;
+            canvas.fill_rect(
+                DipRect::new(
+                    rect.x + 10.0,
+                    rect.y,
+                    (rect.width - 20.0 - chamfer).max(8.0),
+                    2.5,
+                ),
+                accent,
+            )?;
+            canvas.fill_rect(
+                DipRect::new(
+                    rect.x + chamfer + 6.0,
+                    rect.bottom() - 2.0,
+                    (rect.width - chamfer - 16.0).max(8.0),
+                    2.0,
+                ),
+                accent.with_alpha(170),
+            )?;
+        }
+        canvas.stroke_chamfered_rect(rect, chamfer, border, if selected { 1.4 } else { 1.0 })?;
 
         let fg = if effective.disabled {
             V5_TEXT_MUTED
@@ -2042,14 +2080,22 @@ impl DashboardView {
         ctx: &ViewContext,
         now: Instant,
     ) -> Result<(), RenderError> {
-        canvas.fill_rounded_rect(rect, 4.0, V5_CARD_ELEVATED)?;
-        canvas.stroke_rounded_rect(rect, 4.0, V5_BORDER, 1.0)?;
+        canvas.fill_chamfered_rect(rect, 8.0, V5_CARD_ELEVATED)?;
+        canvas.stroke_chamfered_rect(rect, 8.0, V5_BORDER, 1.0)?;
 
         let radius = (rect.width.min(rect.height - 34.0) * 0.38).clamp(40.0, 58.0);
         let center = DipPoint::new(rect.center_x(), rect.y + radius + 16.0);
         let start_deg = 150.0_f32;
         let sweep_deg = 240.0_f32;
-        let segments = 40usize;
+        let segments = 48usize;
+
+        // Subtle inner ring glow.
+        canvas.fill_ellipse(
+            center,
+            radius - 10.0,
+            radius - 10.0,
+            mode_accent(self.snapshot.active_mode).with_alpha(12),
+        )?;
 
         // Background track arc (240 deg)
         let mut bg_pts = Vec::with_capacity(segments + 1);
@@ -2060,21 +2106,34 @@ impl DashboardView {
                 center.y + radius * angle.sin(),
             ));
         }
-        canvas.draw_polyline(&bg_pts, V5_BORDER, 7.5, false)?;
+        canvas.draw_polyline(&bg_pts, V5_BORDER, 8.0, false)?;
 
-        // Subtle outer scale tick dots
-        for tick in 0..=8 {
-            let frac = tick as f32 / 8.0;
+        // Segmented outer tachometer tick ring (16 ticks).
+        for tick in 0..=16 {
+            let frac = tick as f32 / 16.0;
             let angle = (start_deg + sweep_deg * frac) * (PI / 180.0);
+            let major = tick % 4 == 0;
+            let inner_r = radius + 6.5;
+            let outer_r = radius + if major { 11.5 } else { 9.0 };
             let p0 = DipPoint::new(
-                center.x + (radius + 7.0) * angle.cos(),
-                center.y + (radius + 7.0) * angle.sin(),
+                center.x + inner_r * angle.cos(),
+                center.y + inner_r * angle.sin(),
             );
             let p1 = DipPoint::new(
-                center.x + (radius + 10.0) * angle.cos(),
-                center.y + (radius + 10.0) * angle.sin(),
+                center.x + outer_r * angle.cos(),
+                center.y + outer_r * angle.sin(),
             );
-            canvas.draw_line(p0, p1, V5_TEXT_MUTED.with_alpha(150), 1.2, false)?;
+            canvas.draw_line(
+                p0,
+                p1,
+                if major {
+                    V5_TEXT_SECONDARY.with_alpha(180)
+                } else {
+                    V5_TEXT_MUTED.with_alpha(140)
+                },
+                if major { 1.5 } else { 1.0 },
+                false,
+            )?;
         }
 
         let norm_temp = temp_c.filter(|v| v.is_finite());
@@ -2099,8 +2158,8 @@ impl DashboardView {
                     center.y + radius * angle.sin(),
                 ));
             }
-            canvas.draw_polyline(&val_pts, arc_color.with_alpha(52), 12.0, false)?;
-            canvas.draw_polyline(&val_pts, arc_color, 7.5, false)?;
+            canvas.draw_polyline(&val_pts, arc_color.with_alpha(58), 13.0, false)?;
+            canvas.draw_polyline(&val_pts, arc_color, 8.0, false)?;
         }
 
         // Center icon + title + temperature odometer readout
@@ -2159,8 +2218,10 @@ impl DashboardView {
         let clock_str = format_clock_speed(clock_mhz, prefer_ghz);
         let p_rect = DipRect::new(rect.x + 8.0, footer_y, half_w, 22.0);
         let r_rect = DipRect::new(rect.x + 12.0 + half_w, footer_y, half_w, 22.0);
-        canvas.fill_rounded_rect(p_rect, 3.0, V5_CARD_BG)?;
-        canvas.fill_rounded_rect(r_rect, 3.0, V5_CARD_BG)?;
+        canvas.fill_chamfered_rect(p_rect, 5.0, V5_CARD_BG)?;
+        canvas.stroke_chamfered_rect(p_rect, 5.0, V5_BORDER, 1.0)?;
+        canvas.fill_chamfered_rect(r_rect, 5.0, V5_CARD_BG)?;
+        canvas.stroke_chamfered_rect(r_rect, 5.0, V5_BORDER, 1.0)?;
         self.odometer.draw_text(
             canvas,
             p_rect,
@@ -2254,8 +2315,8 @@ impl DashboardView {
             } else {
                 V5_BORDER
             };
-            canvas.fill_rounded_rect(*rect, 4.0, bg)?;
-            canvas.stroke_rounded_rect(*rect, 4.0, border, if selected { 1.3 } else { 1.0 })?;
+            canvas.fill_chamfered_rect(*rect, 5.0, bg)?;
+            canvas.stroke_chamfered_rect(*rect, 5.0, border, if selected { 1.3 } else { 1.0 })?;
             let label = match fmode {
                 FanControlMode::Auto => ctx.tr(StringKey::Auto),
                 FanControlMode::Max => ctx.tr(StringKey::Max),
@@ -2339,8 +2400,8 @@ impl DashboardView {
                     4u64,
                 ),
             ] {
-                canvas.fill_rounded_rect(box_rect, 4.0, V5_CARD_ELEVATED)?;
-                canvas.stroke_rounded_rect(box_rect, 4.0, V5_BORDER, 1.0)?;
+                canvas.fill_chamfered_rect(box_rect, 6.0, V5_CARD_ELEVATED)?;
+                canvas.stroke_chamfered_rect(box_rect, 6.0, V5_BORDER, 1.0)?;
                 let lbl_fmt = TextFormatKey::new(
                     TypographyTokens::FONT_FAMILY,
                     11.0,
@@ -3355,31 +3416,14 @@ impl NativeView for DashboardView {
             ));
             next_id += 1;
 
-            let details_rect = if layout.battery_charge_limit_rect.is_some() {
-                DipRect::new(br.x, br.y + 38.0, br.width, (br.height - 38.0).max(0.0))
-            } else {
-                br
-            };
             frame.controls.push(ControlRecord::button(
                 next_id,
                 ids::BATTERY_DETAILS,
                 ctx.tr(StringKey::Battery_Information),
-                details_rect,
+                br,
                 true,
             ));
             next_id += 1;
-
-            if let Some(limit_rect) = layout.battery_charge_limit_rect {
-                frame.controls.push(ControlRecord::toggle(
-                    next_id,
-                    BATTERY_LIMIT_SW_ID,
-                    "80% Charge Limit",
-                    limit_rect,
-                    self.snapshot.battery_charge_limit_enabled,
-                    true,
-                ));
-                next_id += 1;
-            }
         }
 
         frame.clip_content_controls(layout.scroll_viewport);
@@ -3532,8 +3576,8 @@ impl NativeView for DashboardView {
 
         // Top bar AC/Battery Badge
         let badge_rect = layout.power_badge_rect;
-        canvas.fill_rounded_rect(badge_rect, 4.0, V5_CARD_ELEVATED)?;
-        canvas.stroke_rounded_rect(badge_rect, 4.0, V5_BORDER, 1.0)?;
+        canvas.fill_chamfered_rect(badge_rect, 6.0, V5_CARD_ELEVATED)?;
+        canvas.stroke_chamfered_rect(badge_rect, 6.0, V5_BORDER, 1.0)?;
         let (p_icon, p_color) = if self.snapshot.power_source == PowerSourceKind::Ac {
             ("Lucide.Zap", V5_CYAN)
         } else {
@@ -3698,8 +3742,8 @@ impl NativeView for DashboardView {
 
         if !layout.rail_status_rect.is_empty() {
             let sr = layout.rail_status_rect;
-            canvas.fill_rounded_rect(sr, 3.0, V5_CARD_BG)?;
-            canvas.stroke_rounded_rect(sr, 3.0, active_accent.with_alpha(120), 1.0)?;
+            canvas.fill_chamfered_rect(sr, 7.0, V5_CARD_BG)?;
+            canvas.stroke_chamfered_rect(sr, 7.0, active_accent.with_alpha(150), 1.0)?;
             let cap_fmt = TextFormatKey::new(
                 TypographyTokens::FONT_FAMILY,
                 10.0,
@@ -4059,8 +4103,8 @@ impl NativeView for DashboardView {
                         }
                     })
             };
-            canvas.fill_rounded_rect(layout.refresh_combo_rect, 4.0, combo_bg)?;
-            canvas.stroke_rounded_rect(layout.refresh_combo_rect, 4.0, V5_BORDER, 1.0)?;
+            canvas.fill_chamfered_rect(layout.refresh_combo_rect, 5.0, combo_bg)?;
+            canvas.stroke_chamfered_rect(layout.refresh_combo_rect, 5.0, V5_BORDER, 1.0)?;
             let rate_fmt = TextFormatKey::new(
                 TypographyTokens::FONT_FAMILY,
                 TypographyTokens::FONT_SIZE_TILE,
@@ -4145,12 +4189,12 @@ impl NativeView for DashboardView {
                     AnimatedProperty::Outline,
                 ))
                 .unwrap_or(chev_rest);
-            canvas.fill_rounded_rect(br, 4.0, card_bg)?;
-            canvas.stroke_rounded_rect(
+            canvas.fill_chamfered_rect(br, 8.0, card_bg)?;
+            canvas.stroke_chamfered_rect(
                 br,
-                4.0,
+                8.0,
                 if batt_state.hovered {
-                    V5_CYAN.with_alpha(120)
+                    V5_CYAN.with_alpha(150)
                 } else {
                     V5_BORDER
                 },
@@ -4215,7 +4259,8 @@ impl NativeView for DashboardView {
                 gear_pill_size,
                 gear_pill_size,
             );
-            canvas.fill_rounded_rect(details_pill_rect, 4.0, details_pill_bg)?;
+            canvas.fill_chamfered_rect(details_pill_rect, 5.0, details_pill_bg)?;
+            canvas.stroke_chamfered_rect(details_pill_rect, 5.0, V5_BORDER, 1.0)?;
             ThemedIcon::stroke("Lucide.ChevronRight").draw(
                 canvas,
                 DipRect::new(
@@ -4279,30 +4324,6 @@ impl NativeView for DashboardView {
                 6,
                 now,
             )?;
-            if let Some(limit_rect) = layout.battery_charge_limit_rect {
-                let limit_theme =
-                    v5_control_theme(&ctx.theme, mode_accent(self.snapshot.active_mode));
-                SettingSwitchRow {
-                    title: "80% Charge Limit".to_string(),
-                    icon_key: None,
-                    warning_tooltip: None,
-                    switch: RectangularSwitch {
-                        checked: self.snapshot.battery_charge_limit_enabled,
-                        on_text: None,
-                        off_text: None,
-                        state: self.state_for(BATTERY_LIMIT_SW_ID, true),
-                        automation_id: BATTERY_LIMIT_SW_ID.to_string(),
-                    },
-                }
-                .draw_with_motion(
-                    canvas,
-                    limit_rect,
-                    &limit_theme,
-                    ctx.locale.code(),
-                    &self.motion,
-                    NODE_BATTERY_LIMIT_SW,
-                )?;
-            }
 
             let meter_rect = DipRect::new(
                 br.x + 14.0,
@@ -4868,16 +4889,8 @@ impl NativeView for DashboardView {
                 next,
             ))];
         }
-        if id == BATTERY_LIMIT_SW_ID {
-            let prev = self.snapshot.battery_charge_limit_enabled;
-            let next = !prev;
-            self.snapshot.battery_charge_limit_enabled = next;
-            self.motion
-                .trigger_switch_progress(NODE_BATTERY_LIMIT_SW, prev, next, Instant::now());
-            return vec![ViewAction::SetBatteryChargeLimit(next)];
-        }
         if id == ids::BATTERY_DETAILS {
-            return vec![ViewAction::OpenWindow(WindowSurfaceId::Battery)];
+            return vec![ViewAction::OpenWindowsBatterySettings];
         }
         if id == "Dashboard.AutoRefresh" {
             return vec![ViewAction::SetAutoRefreshRate(
@@ -5800,18 +5813,13 @@ mod tests {
             ))]
         );
 
-        let lim_rect = frame.find_control(BATTERY_LIMIT_SW_ID).unwrap().rect;
-        let lim_pt = DipPoint::new(lim_rect.center_x(), lim_rect.center_y());
-        let _ = view.handle_pointer_down(lim_pt, MouseButton::Left, &ctx);
+        assert!(frame.find_control("Dashboard.BatteryChargeLimit").is_none());
+        let batt_rect = frame.find_control(ids::BATTERY_DETAILS).unwrap().rect;
+        let batt_pt = DipPoint::new(batt_rect.center_x(), batt_rect.center_y());
+        let _ = view.handle_pointer_down(batt_pt, MouseButton::Left, &ctx);
         assert_eq!(
-            view.handle_pointer_up(lim_pt, MouseButton::Left, &ctx),
-            vec![ViewAction::SetBatteryChargeLimit(true)]
-        );
-        // Clicking again while 80% is enabled must dispatch false (100%), not be swallowed by battery_rect.
-        let _ = view.handle_pointer_down(lim_pt, MouseButton::Left, &ctx);
-        assert_eq!(
-            view.handle_pointer_up(lim_pt, MouseButton::Left, &ctx),
-            vec![ViewAction::SetBatteryChargeLimit(false)]
+            view.handle_pointer_up(batt_pt, MouseButton::Left, &ctx),
+            vec![ViewAction::OpenWindowsBatterySettings]
         );
 
         for mode in [

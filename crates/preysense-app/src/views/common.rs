@@ -66,6 +66,7 @@ pub enum ViewAction {
     CloseWindow(WindowSurfaceId),
     MinimizeWindow(WindowSurfaceId),
     OpenWindow(WindowSurfaceId),
+    OpenWindowsBatterySettings,
     QuitApplication,
 
     // Dashboard

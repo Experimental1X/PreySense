@@ -725,13 +725,22 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn shell_open_target(target: &str) {
+fn shell_open_target_checked(target: &str) -> bool {
     let verb = HSTRING::from("open");
     let file = HSTRING::from(target);
     // SAFETY: `verb` and `file` are valid NUL-terminated UTF-16 `HSTRING` buffers
     // owned for the full duration of `ShellExecuteW`.
-    unsafe {
-        let _ = ShellExecuteW(None, &verb, &file, None, None, SW_SHOWNORMAL);
+    let res = unsafe { ShellExecuteW(None, &verb, &file, None, None, SW_SHOWNORMAL) };
+    (res.0 as isize) > 32
+}
+
+fn shell_open_target(target: &str) {
+    let _ = shell_open_target_checked(target);
+}
+
+fn open_windows_battery_settings() {
+    if !shell_open_target_checked("ms-settings:batterysaver") {
+        let _ = shell_open_target_checked("ms-settings:powersleep");
     }
 }
 
@@ -9941,6 +9950,11 @@ impl AppRuntimeCore {
             }
             ViewAction::OpenWindow(id) => {
                 self.open_window(id);
+            }
+            ViewAction::OpenWindowsBatterySettings => {
+                if !self.simulate_mode {
+                    open_windows_battery_settings();
+                }
             }
             ViewAction::SelectDashboardTab(tab) => {
                 if let Some(dash) = self.windows.dashboard.as_ref() {

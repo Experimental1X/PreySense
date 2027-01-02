@@ -9,10 +9,9 @@ use preysense_platform::windows::Foundation::Numerics::{Matrix3x2, Vector2 as D2
 use preysense_platform::windows::Win32::Foundation::{E_FAIL, HWND, RECT};
 use preysense_platform::windows::Win32::Graphics::Direct2D::Common::{
     D2D_POINT_2U, D2D_RECT_F, D2D_RECT_U, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE,
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BORDER_MODE_HARD, D2D1_COLOR_F,
-    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
-    D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_FILL_MODE_ALTERNATE,
-    D2D1_FILL_MODE_WINDING, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BORDER_MODE_HARD, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN,
+    D2D1_FILL_MODE_ALTERNATE, D2D1_FILL_MODE_WINDING, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 #[cfg(any(debug_assertions, feature = "d2d-debug"))]
 use preysense_platform::windows::Win32::Graphics::Direct2D::D2D1_DEBUG_LEVEL_INFORMATION;
@@ -27,14 +26,13 @@ use preysense_platform::windows::Win32::Graphics::Direct2D::{
     D2D1_IMAGE_BRUSH_PROPERTIES, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS_NONE,
     D2D1_LAYER_PARAMETERS, D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_PRESENT_OPTIONS_NONE, D2D1_PRIMITIVE_BLEND_COPY, D2D1_PRIMITIVE_BLEND_SOURCE_OVER,
-    D2D1_PROPERTY_TYPE_ENUM, D2D1_PROPERTY_TYPE_FLOAT,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget,
-    ID2D1DeviceContext, ID2D1Effect, ID2D1Factory, ID2D1Factory1, ID2D1HwndRenderTarget,
-    ID2D1Image, ID2D1Layer, ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RenderTarget,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_PROPERTY_TYPE_ENUM, D2D1_PROPERTY_TYPE_FLOAT, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory,
+    ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1DeviceContext, ID2D1Effect, ID2D1Factory, ID2D1Factory1,
+    ID2D1HwndRenderTarget, ID2D1Image, ID2D1Layer, ID2D1LinearGradientBrush, ID2D1PathGeometry,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use preysense_platform::windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
@@ -884,9 +882,15 @@ impl DirectWriteTextCache {
         let (layout, _) = self.create_layout(text, spec, max_width, max_height, line_height)?;
         // Search only on a full-cache miss. Hits never scan or shift the LRU list.
         if self.layout_count >= MAX_TEXT_LAYOUT_CACHE
-            && let Some((oldest_hash, index, _)) = self.layouts.iter()
-                .flat_map(|(&hash, bucket)| bucket.iter().enumerate()
-                    .map(move |(i, entry)| (hash, i, entry.last_used)))
+            && let Some((oldest_hash, index, _)) = self
+                .layouts
+                .iter()
+                .flat_map(|(&hash, bucket)| {
+                    bucket
+                        .iter()
+                        .enumerate()
+                        .map(move |(i, entry)| (hash, i, entry.last_used))
+                })
                 .min_by_key(|&(_, _, tick)| tick)
             && let Some(bucket) = self.layouts.get_mut(&oldest_hash)
         {
@@ -1847,8 +1851,7 @@ impl<'a> Canvas<'a> {
         let left = ((rect.x * sx).floor() - pad_px as f32).clamp(0.0, max_w as f32) as u32;
         let top = ((rect.y * sy).floor() - pad_px as f32).clamp(0.0, max_h as f32) as u32;
         let right = ((rect.right() * sx).ceil() + pad_px as f32).clamp(0.0, max_w as f32) as u32;
-        let bottom =
-            ((rect.bottom() * sy).ceil() + pad_px as f32).clamp(0.0, max_h as f32) as u32;
+        let bottom = ((rect.bottom() * sy).ceil() + pad_px as f32).clamp(0.0, max_h as f32) as u32;
         if right <= left || bottom <= top {
             return false;
         }
@@ -1898,7 +1901,8 @@ impl<'a> Canvas<'a> {
             else {
                 return false;
             };
-            self.surface.blur_scratch = Some((copy_w, copy_h, transparent, dpi_x_bits, dpi_y_bits, bmp));
+            self.surface.blur_scratch =
+                Some((copy_w, copy_h, transparent, dpi_x_bits, dpi_y_bits, bmp));
         }
         let Some((_, _, _, _, _, snapshot)) = self.surface.blur_scratch.as_ref() else {
             return false;
@@ -2143,6 +2147,106 @@ impl<'a> Canvas<'a> {
         Ok(())
     }
 
+    pub fn fill_polygon(&mut self, points: &[DipPoint], color: Rgba) -> Result<(), RenderError> {
+        if points.len() < 3 || color.a == 0 {
+            return Ok(());
+        }
+        self.surface.prepare_brush(color);
+        // SAFETY: Builds a closed transient path geometry from valid points and fills it immediately.
+        unsafe {
+            let geo = ID2D1Factory::CreatePathGeometry(self.factory)?;
+            let sink = geo.Open()?;
+            sink.BeginFigure(
+                D2D_POINT_2F {
+                    x: points[0].x,
+                    y: points[0].y,
+                },
+                D2D1_FIGURE_BEGIN_FILLED,
+            );
+            for pt in &points[1..] {
+                sink.AddLine(D2D_POINT_2F { x: pt.x, y: pt.y });
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            self.surface
+                .target
+                .FillGeometry(&geo, &self.surface.solid_brush, None);
+        }
+        Ok(())
+    }
+
+    pub fn stroke_polygon(
+        &mut self,
+        points: &[DipPoint],
+        color: Rgba,
+        thickness: f32,
+    ) -> Result<(), RenderError> {
+        if points.len() < 3 || color.a == 0 || thickness <= 0.0 {
+            return Ok(());
+        }
+        self.surface.prepare_brush(color);
+        // SAFETY: Builds a closed transient path geometry from valid points and strokes it immediately.
+        unsafe {
+            let geo = ID2D1Factory::CreatePathGeometry(self.factory)?;
+            let sink = geo.Open()?;
+            sink.BeginFigure(
+                D2D_POINT_2F {
+                    x: points[0].x,
+                    y: points[0].y,
+                },
+                D2D1_FIGURE_BEGIN_HOLLOW,
+            );
+            for pt in &points[1..] {
+                sink.AddLine(D2D_POINT_2F { x: pt.x, y: pt.y });
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            self.surface.target.DrawGeometry(
+                &geo,
+                &self.surface.solid_brush,
+                thickness,
+                &self.surface.round_stroke,
+            );
+        }
+        Ok(())
+    }
+
+    pub fn chamfered_rect_points(rect: DipRect, chamfer: f32) -> [DipPoint; 6] {
+        let c = chamfer
+            .max(0.0)
+            .min(rect.width * 0.45)
+            .min(rect.height * 0.45);
+        [
+            DipPoint::new(rect.x, rect.y),
+            DipPoint::new(rect.right() - c, rect.y),
+            DipPoint::new(rect.right(), rect.y + c),
+            DipPoint::new(rect.right(), rect.bottom()),
+            DipPoint::new(rect.x + c, rect.bottom()),
+            DipPoint::new(rect.x, rect.bottom() - c),
+        ]
+    }
+
+    pub fn fill_chamfered_rect(
+        &mut self,
+        rect: DipRect,
+        chamfer: f32,
+        color: Rgba,
+    ) -> Result<(), RenderError> {
+        let pts = Self::chamfered_rect_points(rect, chamfer);
+        self.fill_polygon(&pts, color)
+    }
+
+    pub fn stroke_chamfered_rect(
+        &mut self,
+        rect: DipRect,
+        chamfer: f32,
+        color: Rgba,
+        thickness: f32,
+    ) -> Result<(), RenderError> {
+        let pts = Self::chamfered_rect_points(rect, chamfer);
+        self.stroke_polygon(&pts, color, thickness)
+    }
+
     /// Draws a vertical linear gradient (used for `PortraitGameCard` lower 44% contrast scrim).
     pub fn fill_vertical_gradient_rounded_rect(
         &mut self,
@@ -2326,8 +2430,13 @@ impl<'a> Canvas<'a> {
         let line_height_bits = line_height.map(f32::to_bits);
         let cache = &mut self.surface.styled_layouts;
         if let Some(index) = cache.iter().position(|entry| {
-            entry.key.matches_spec(text, spec, width.to_bits(), height.to_bits(), line_height_bits)
-                && entry.spans == spans
+            entry.key.matches_spec(
+                text,
+                spec,
+                width.to_bits(),
+                height.to_bits(),
+                line_height_bits,
+            ) && entry.spans == spans
         }) {
             if index + 1 != cache.len() {
                 let entry = cache.remove(index).expect("matched styled layout");
@@ -2377,7 +2486,11 @@ impl<'a> Canvas<'a> {
         line_height: Option<f32>,
     ) -> Result<IDWriteTextLayout, RenderError> {
         let (layout, total_utf16) = self.text_cache.create_layout(
-            text, base_key.as_spec(), rect.width.max(1.0), rect.height.max(1.0), line_height,
+            text,
+            base_key.as_spec(),
+            rect.width.max(1.0),
+            rect.height.max(1.0),
+            line_height,
         )?;
         apply_style_spans(&layout, total_utf16, spans);
         for span in spans {
@@ -2395,9 +2508,11 @@ impl<'a> Canvas<'a> {
             if !self.surface.styled_brushes.contains_key(&color) {
                 let brush_color = d2d_color(color);
                 // SAFETY: Creates a cached solid brush on the active target (dropped with surface).
-                let Ok(brush) =
-                    (unsafe { self.surface.target.CreateSolidColorBrush(&brush_color, None) })
-                else {
+                let Ok(brush) = (unsafe {
+                    self.surface
+                        .target
+                        .CreateSolidColorBrush(&brush_color, None)
+                }) else {
                     continue;
                 };
                 if self.surface.styled_brushes.len() >= 32
@@ -2521,7 +2636,11 @@ impl<'a> Canvas<'a> {
             .checked_mul(height as usize)
             .and_then(|n| n.checked_mul(4))
             .unwrap_or(0);
-        if width == 0 || height == 0 || expected == 0 || pixels.len() < expected || dst_rect.is_empty()
+        if width == 0
+            || height == 0
+            || expected == 0
+            || pixels.len() < expected
+            || dst_rect.is_empty()
         {
             return Ok(false);
         }
@@ -3149,7 +3268,9 @@ mod tests {
         let mut cache = DirectWriteTextCache::new().unwrap();
         let fmt = TextFormatKey::new("Segoe UI", 12.0, TextWeight::Normal, "en-US");
         let mut layout = |n: usize| {
-            cache.get_or_create_layout(&n.to_string(), &fmt, 60.0, 20.0).unwrap()
+            cache
+                .get_or_create_layout(&n.to_string(), &fmt, 60.0, 20.0)
+                .unwrap()
         };
         let first = layout(0);
         let second = layout(1);
@@ -3203,8 +3324,16 @@ mod tests {
             )
             .unwrap();
         assert_eq!(measured, m_uniform);
-        assert!([overhangs.left, overhangs.top, overhangs.right, overhangs.bottom]
-            .into_iter().all(f32::is_finite));
+        assert!(
+            [
+                overhangs.left,
+                overhangs.top,
+                overhangs.right,
+                overhangs.bottom
+            ]
+            .into_iter()
+            .all(f32::is_finite)
+        );
         assert_eq!(cache.cached_layout_count(), 2);
         assert!(m_default.width > 0.0 && m_uniform.height > 0.0);
     }
@@ -3278,7 +3407,14 @@ mod tests {
                 canvas.draw_styled_text("42", rect, &tabular, Rgba::WHITE, &[], None)?;
                 assert_eq!(canvas.surface.styled_layouts.len(), 2);
                 for i in 2..MAX_STYLED_LAYOUT_CACHE {
-                    canvas.draw_styled_text(&i.to_string(), rect, &tabular, Rgba::WHITE, &[span], None)?;
+                    canvas.draw_styled_text(
+                        &i.to_string(),
+                        rect,
+                        &tabular,
+                        Rgba::WHITE,
+                        &[span],
+                        None,
+                    )?;
                 }
                 span.color = Some(Rgba::WHITE);
                 canvas.draw_styled_text("Hi", rect, &fmt, Rgba::WHITE, &[span], None)?;
@@ -3317,7 +3453,9 @@ mod tests {
 
     #[test]
     fn backdrop_blur_replaces_sharp_pixels_on_premultiplied_hwnd_target() {
-        use crate::window::{WindowConfig, WindowEvent, WindowEventHandler, WindowHost, create_window};
+        use crate::window::{
+            WindowConfig, WindowEvent, WindowEventHandler, WindowHost, create_window,
+        };
         struct Noop;
         impl WindowEventHandler for Noop {
             fn on_event(&mut self, _host: &mut WindowHost, _event: WindowEvent) {}
@@ -3417,7 +3555,10 @@ mod tests {
             preysense_platform::windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd)
         };
         assert!(res.is_ok(), "render failed: {res:?}");
-        assert!(blur_ok, "backdrop blur must succeed on premultiplied HWND target");
+        assert!(
+            blur_ok,
+            "backdrop blur must succeed on premultiplied HWND target"
+        );
         // Outside popup remains untouched sharp white.
         assert_eq!(after[0], [255, 255, 255, 255]);
         // Inside popup, sharp white stripe MUST be replaced by blurred pixels (not kept at 255!).
@@ -3436,7 +3577,9 @@ mod tests {
 
     #[test]
     fn rounded_rect_shadow_only_darkens_premultiplied_glass_target() {
-        use crate::window::{WindowConfig, WindowEvent, WindowEventHandler, WindowHost, create_window};
+        use crate::window::{
+            WindowConfig, WindowEvent, WindowEventHandler, WindowHost, create_window,
+        };
         struct Noop;
         impl WindowEventHandler for Noop {
             fn on_event(&mut self, _host: &mut WindowHost, _event: WindowEvent) {}
