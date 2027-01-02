@@ -5771,12 +5771,12 @@ mod tests {
         let _ = view.handle_pointer_down(main_pt, MouseButton::Left, &ctx);
         assert_eq!(
             view.handle_pointer_up(main_pt, MouseButton::Left, &ctx),
-            vec![ViewAction::OpenWindow(WindowSurfaceId::Battery)]
+            vec![ViewAction::OpenWindowsBatterySettings]
         );
         let _ = view.handle_pointer_down(pill_pt, MouseButton::Left, &ctx);
         assert_eq!(
             view.handle_pointer_up(pill_pt, MouseButton::Left, &ctx),
-            vec![ViewAction::OpenWindow(WindowSurfaceId::Battery)]
+            vec![ViewAction::OpenWindowsBatterySettings]
         );
     }
 
