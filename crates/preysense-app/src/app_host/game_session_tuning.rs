@@ -598,6 +598,11 @@ impl AppRuntimeCore {
     }
 
     pub(super) fn apply_effective_fan_profile(&mut self) {
+        if self.is_legacy_turbo_fans_owned() {
+            self.disarm_software_fan_loop();
+            let _ = self.sync_telemetry_demand();
+            return;
+        }
         match self.session_fan_override() {
             None => self.apply_active_fan_profile(),
             Some(preysense_contracts::FanControlMode::Custom) => {

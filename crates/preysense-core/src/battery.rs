@@ -819,6 +819,8 @@ pub fn decode_health_control_status(
             Some(ushorts[0] as u8)
         }
         BatteryWmiValue::U8(b) => Some(*b),
+        BatteryWmiValue::U16(u) if *u <= u16::from(u8::MAX) => Some(*u as u8),
+        BatteryWmiValue::U32(u) if *u <= u32::from(u8::MAX) => Some(*u as u8),
         BatteryWmiValue::I32(i) if (0..=i32::from(u8::MAX)).contains(i) => Some(*i as u8),
         _ => None,
     };
@@ -1936,7 +1938,10 @@ mod tests {
                 runtime_state: RuntimeCapabilityState::Available,
                 reason: "ok".into(),
             };
-            assert_eq!(cap.to_contract(bad_state).state, BatteryCalibrationState::Failed);
+            assert_eq!(
+                cap.to_contract(bad_state).state,
+                BatteryCalibrationState::Failed
+            );
         }
     }
 
@@ -1969,7 +1974,11 @@ mod tests {
             0x010A_1F00,
             u64::MAX,
         ] {
-            assert_eq!(decode_usb_charging_level(bad), None, "expected None for 0x{bad:X}");
+            assert_eq!(
+                decode_usb_charging_level(bad),
+                None,
+                "expected None for 0x{bad:X}"
+            );
         }
     }
 }

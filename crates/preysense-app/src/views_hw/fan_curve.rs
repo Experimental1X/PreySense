@@ -1594,11 +1594,13 @@ impl FanCurveView {
             } else {
                 0.0
             };
+            let turbo_hint = if self.fan_controls_locked { 24.0 } else { 0.0 };
             SpacingTokens::CARD_PADDING
                 + 22.0
                 + 8.0
                 + 38.0
                 + coolboost
+                + turbo_hint
                 + SpacingTokens::CARD_PADDING
         } else {
             Self::TOP_CARD_HEIGHT
@@ -1765,11 +1767,11 @@ impl FanCurveView {
             ),
             Some(_) => DipRect::new(
                 top.x,
-                if self.inline_coolboost() {
+                (if self.inline_coolboost() {
                     inline_coolboost_rect.bottom()
                 } else {
                     modes.bottom()
-                },
+                }) + if self.fan_controls_locked { 24.0 } else { 0.0 },
                 top.width,
                 self.editor_height(),
             ),
@@ -3328,6 +3330,30 @@ impl HwViewSurface for FanCurveView {
                 l.coolboost,
                 ctx,
                 state_for(FanHit::CoolBoost, controls_disabled),
+            )?;
+        }
+        if self.embedded && self.fan_controls_locked {
+            let hint_y = if self.inline_coolboost() {
+                l.coolboost.bottom() + 4.0
+            } else {
+                l.modes.bottom() + 4.0
+            };
+            let hint_rect = DipRect::new(l.modes.x, hint_y, l.modes.width, 18.0);
+            let mut hint_fmt = TextFormatKey::new(
+                TypographyTokens::FONT_FAMILY,
+                11.0,
+                TextWeight::Normal,
+                ctx.locale.code(),
+            );
+            hint_fmt = hint_fmt
+                .with_align(TextAlign::Leading, VerticalAlign::Center)
+                .with_ellipsis(true);
+            canvas.draw_text(
+                "Fans & CoolBoost managed automatically in Turbo mode",
+                hint_rect,
+                &hint_fmt,
+                theme.text_muted,
+                None,
             )?;
         }
         if self.embedded && self.curve_editor_supported() && self.show_fan_settings_card() {

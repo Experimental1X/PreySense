@@ -1008,7 +1008,10 @@ fn is_battery_mode_accepted(
     let ret_ok = match return_value {
         Some(WmiValue::Bool(true)) => true,
         Some(v) if v.as_u64() == Some(0) => true,
-        None | Some(WmiValue::Null) => firmware_status.and_then(WmiValue::as_u64) == Some(0),
+        None | Some(WmiValue::Null) => {
+            matches!(firmware_status, None | Some(WmiValue::Null))
+                || firmware_status.and_then(WmiValue::as_u64) == Some(0)
+        }
         _ => false,
     };
     fw_ok && ret_ok

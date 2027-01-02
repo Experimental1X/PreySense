@@ -2114,6 +2114,7 @@ pub struct AppRuntimeCore {
     gpu_job: Option<GpuJobHandle>,
     /// GPU tile action deferred until the in-flight passive readout finishes.
     pending_gpu_request: Option<PendingGpuRequest>,
+    pending_gpu_tile: Option<GpuModeTile>,
     gpu_cancel: Arc<AtomicBool>,
     gpu_readout: Option<preysense_core::gpu_switch::GpuDisplayReadout>,
     /// Last DDS selection reported by NVIDIA; kept while the dGPU sleeps.
@@ -2420,6 +2421,7 @@ impl AppRuntimeCore {
             last_gpu_capabilities: None,
             gpu_job: None,
             pending_gpu_request: None,
+            pending_gpu_tile: None,
             gpu_cancel: Arc::new(AtomicBool::new(false)),
             gpu_readout: None,
             last_dds_status: None,
@@ -3372,19 +3374,22 @@ impl AppRuntimeCore {
         let _ = self.sync_telemetry_demand();
     }
 
-    fn apply_active_fan_profile(&mut self) {
-        let mode = self.state.active_mode;
-        let legacy_turbo_fans_owned = mode == PowerMode::Turbo
+    pub(super) fn is_legacy_turbo_fans_owned(&self) -> bool {
+        self.state.active_mode == PowerMode::Turbo
             && matches!(
                 &self.backend,
                 HardwareBackendSlot::Production { runtime, .. }
                     if runtime.is_legacy_mode_fallback_active()
-            );
-        if legacy_turbo_fans_owned {
+            )
+    }
+
+    fn apply_active_fan_profile(&mut self) {
+        if self.is_legacy_turbo_fans_owned() {
             self.disarm_software_fan_loop();
             let _ = self.sync_telemetry_demand();
             return;
         }
+        let mode = self.state.active_mode;
         let target = self
             .store
             .read(|cfg| cfg.profiles.mode(mode_config_key(mode)).fan.control_mode);
@@ -7729,6 +7734,9 @@ impl AppRuntimeCore {
     /// the first DDS response, show the saved Optimus choice on that route.
     /// Keep the hardware state and display-return guard independent of this hint.
     fn dashboard_gpu_tile(&self, preference: u8) -> Option<GpuModeTile> {
+        if let Some(pending) = self.pending_gpu_tile {
+            return Some(pending);
+        }
         let active = self.state.active_gpu_tile;
         let drs_fallback = self
             .gpu_readout
@@ -7797,7 +7805,10 @@ impl AppRuntimeCore {
                 })
             }
             HardwareBackendSlot::Production { .. } => match self.gpu_readout {
-                Some(readout) => readout.capabilities(self.last_dds_status, switching),
+                Some(readout) => {
+                    let drs_fallback = readout.is_drs_fallback_active(self.last_dds_status);
+                    readout.capabilities(self.last_dds_status, switching && !drs_fallback)
+                }
                 None => GpuModeCapabilityEvaluator::evaluate(GpuModeEvalInput {
                     is_pending: true,
                     nvidia_display_disabled: Some(false),
@@ -7843,6 +7854,9 @@ impl AppRuntimeCore {
             return false;
         }
         if job.is_switch() {
+            if let GpuJob::Switch(tile) | GpuJob::SwitchConfirmedBios(tile) = job {
+                self.pending_gpu_tile = Some(tile);
+            }
             self.refresh_gpu_capabilities();
             self.sync_open_window_snapshots(WindowSurfaceId::Dashboard);
         }
@@ -7858,6 +7872,7 @@ impl AppRuntimeCore {
             GpuJobPoll::Pending => {}
             GpuJobPoll::Lost => {
                 self.gpu_job = None;
+                self.pending_gpu_tile = None;
                 self.log.logger().error(&format!(
                     "Background GPU job {job:?} ended without a result."
                 ));
@@ -7888,6 +7903,7 @@ impl AppRuntimeCore {
 
     fn apply_gpu_job_report(&mut self, report: GpuJobReport) {
         use preysense_core::gpu_switch::GpuSwitchOutcome;
+        self.pending_gpu_tile = None;
         let GpuJobReport {
             job,
             readout,
@@ -10001,6 +10017,9 @@ impl AppRuntimeCore {
                 self.request_manual_mode(mode, self.live_mode_power_source());
             }
             ViewAction::SetFanControlMode(mode) => {
+                if self.is_legacy_turbo_fans_owned() {
+                    return false;
+                }
                 let active_mode = self.state.active_mode;
                 let key = mode_config_key(active_mode);
                 if mode == preysense_contracts::FanControlMode::Custom {
@@ -10049,6 +10068,9 @@ impl AppRuntimeCore {
                 }
             }
             ViewAction::SetFanBoostPercent { cpu, gpu } => {
+                if self.is_legacy_turbo_fans_owned() {
+                    return false;
+                }
                 let active_mode = self.state.active_mode;
                 let key = mode_config_key(active_mode);
                 let cpu_clamped = cpu.min(100);
@@ -11186,6 +11208,9 @@ impl AppRuntimeCore {
                 reset,
             } => {
                 let target_mode = self.tuning_selected_mode.unwrap_or(self.state.active_mode);
+                if target_mode == PowerMode::Turbo && self.is_legacy_turbo_fans_owned() {
+                    return;
+                }
                 let mode_key = mode_config_key(target_mode);
                 let eff_enabled = enabled && !reset;
                 let eff_target = if reset { None } else { target_celsius };
@@ -11442,6 +11467,9 @@ impl AppRuntimeCore {
                     return;
                 }
                 let target_mode = self.tuning_selected_mode.unwrap_or(self.state.active_mode);
+                if target_mode == PowerMode::Turbo && self.is_legacy_turbo_fans_owned() {
+                    return;
+                }
                 if mode == preysense_contracts::FanControlMode::Custom {
                     let (_, method, _, profile, _, _) =
                         self.build_active_fan_profile_spec(target_mode);
@@ -11497,6 +11525,9 @@ impl AppRuntimeCore {
                 }
             }
             HwViewAction::SetCoolBoost(enabled) => {
+                if self.is_legacy_turbo_fans_owned() {
+                    return;
+                }
                 self.cool_boost_gen = self.cool_boost_gen.wrapping_add(1);
                 let revision = self.cool_boost_gen;
                 if let HardwareBackendSlot::Production {
@@ -11761,6 +11792,9 @@ impl AppRuntimeCore {
                 custom_gpu_ceiling_rpm,
             } => {
                 let target_mode = self.tuning_selected_mode.unwrap_or(self.state.active_mode);
+                if target_mode == PowerMode::Turbo && self.is_legacy_turbo_fans_owned() {
+                    return;
+                }
                 let qualified = self
                     .windows
                     .native_ec_stage_editor
@@ -13487,8 +13521,12 @@ impl AppRuntimeCore {
         // One GPU job at a time. A click during a passive readout runs once it lands;
         // clicks during a switch or dialog preparation are ignored.
         if let Some(job) = self.gpu_job.as_ref() {
-            if matches!(job.job, GpuJob::Refresh { .. }) {
+            if matches!(job.job, GpuJob::Refresh { .. }) || (drs_fallback && job.job.is_switch()) {
                 self.pending_gpu_request = Some(PendingGpuRequest::Select(tile));
+                if drs_fallback {
+                    self.pending_gpu_tile = Some(tile);
+                    self.sync_open_window_snapshots(WindowSurfaceId::Dashboard);
+                }
             }
             return;
         }
@@ -18725,6 +18763,37 @@ mod tests {
         });
         assert!(cpu_clk.as_deref().is_some_and(|s| s.contains("3.85 GHz")));
         assert!(gpu_clk.as_deref().is_some_and(|s| s.ends_with("• —")));
+
+        core.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn turbo_tab_switches_preserve_fan_mode_and_pending_gpu_tile_highlights_immediately() {
+        let (mut core, dir) = simulated_test_core("turbo_tab_and_drs_pending");
+        core.open_window(WindowSurfaceId::Dashboard);
+        core.handle_view_action(ViewAction::SetPowerMode(PowerMode::Turbo));
+        core.handle_view_action(ViewAction::SetFanControlMode(FanControlMode::Max));
+        assert_eq!(core.state.active_mode, PowerMode::Turbo);
+
+        core.handle_view_action(ViewAction::SelectDashboardTab(DashboardRailTab::Settings));
+        core.handle_view_action(ViewAction::SelectDashboardTab(DashboardRailTab::Home));
+        core.handle_view_action(ViewAction::SelectDashboardTab(DashboardRailTab::Scenario));
+        core.handle_view_action(ViewAction::SelectDashboardTab(DashboardRailTab::Home));
+
+        assert_eq!(core.state.active_mode, PowerMode::Turbo);
+        assert_eq!(
+            core.store
+                .read(|cfg| cfg.profiles.mode("Turbo").fan.control_mode),
+            FanControlMode::Max
+        );
+
+        core.pending_gpu_tile = Some(GpuModeTile::Dgpu);
+        assert_eq!(
+            core.dashboard_gpu_tile(preysense_gpu::dds::DdsDisplayMode::Optimus as u8),
+            Some(GpuModeTile::Dgpu)
+        );
+        core.pending_gpu_tile = None;
 
         core.shutdown();
         let _ = fs::remove_dir_all(&dir);

@@ -2388,7 +2388,7 @@ impl DashboardView {
                 )?;
             }
             let hint = if !self.snapshot.fan_controls_enabled {
-                "Fans managed automatically in Turbo mode"
+                "Fans & CoolBoost managed automatically in Turbo mode"
             } else if self.snapshot.fan_mode == FanControlMode::Max {
                 "Maximum cooling speed active"
             } else {
@@ -5806,6 +5806,12 @@ mod tests {
         assert_eq!(
             view.handle_pointer_up(lim_pt, MouseButton::Left, &ctx),
             vec![ViewAction::SetBatteryChargeLimit(true)]
+        );
+        // Clicking again while 80% is enabled must dispatch false (100%), not be swallowed by battery_rect.
+        let _ = view.handle_pointer_down(lim_pt, MouseButton::Left, &ctx);
+        assert_eq!(
+            view.handle_pointer_up(lim_pt, MouseButton::Left, &ctx),
+            vec![ViewAction::SetBatteryChargeLimit(false)]
         );
 
         for mode in [

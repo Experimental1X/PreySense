@@ -488,6 +488,20 @@ pub fn switch_dds_tile<H: GpuSwitchHw>(
     }
 
     let dds_installed = dds_installed_cached.unwrap_or_else(|| hw.dds_installed());
+    if !restoring
+        && firmware_mux.is_none()
+        && hw.firmware_mux_supported() != Some(true)
+        && hw.nvidia_display_disabled() == Some(false)
+        && hw.nvidia_adapter_present()
+        && hw.drs_available()
+        && (!dds_installed
+            || hw
+                .dds_status(false)
+                .is_some_and(|s| !s.is_supported && s.kmd_response == 0))
+        && let Some(pref) = preference_for_tile(tile)
+    {
+        return switch_drs_preference(hw, tile, pref);
+    }
     let known = |s: &Option<DdsStatus>| s.is_some_and(|s| s.has_known_selection());
     let mut current = if dds_installed {
         hw.dds_status(true)

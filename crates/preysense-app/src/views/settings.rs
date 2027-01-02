@@ -1524,5 +1524,11 @@ mod tests {
             view.handle_pointer_up(pt, MouseButton::Left, &ctx),
             vec![ViewAction::SetBatteryChargeLimit(true)]
         );
+        // Clicking 100% while 80% is active must dispatch SetBatteryChargeLimit(false).
+        let _ = view.handle_pointer_down(pt, MouseButton::Left, &ctx);
+        assert_eq!(
+            view.handle_pointer_up(pt, MouseButton::Left, &ctx),
+            vec![ViewAction::SetBatteryChargeLimit(false)]
+        );
     }
 }
