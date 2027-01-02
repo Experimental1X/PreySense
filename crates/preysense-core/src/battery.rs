@@ -2021,11 +2021,11 @@ mod tests {
             BatteryHealthControlState::Optimized,
             0x03,
         ));
-        wmi_reject.set_result = false;
+        wmi_reject.accept_writes = false;
         let svc_reject = BatteryService::new(
             wmi_reject,
             FakeConfig {
-                charge_limit_enabled: true,
+                charge_limit_enabled: Some(true),
                 ..FakeConfig::default()
             },
             FakeSleepGuard::default(),
@@ -2048,7 +2048,7 @@ mod tests {
         let svc_ok = BatteryService::new(
             wmi_ok,
             FakeConfig {
-                charge_limit_enabled: true,
+                charge_limit_enabled: Some(true),
                 ..FakeConfig::default()
             },
             FakeSleepGuard::default(),

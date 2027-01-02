@@ -17312,7 +17312,7 @@ mod tests {
         core.apply_effective_fan_profile();
         assert_eq!(
             core.backend.simulator().expect("sim").fan_mode,
-            FanControlMode::Max
+            preysense_contracts::FanControlMode::Max
         );
 
         core.handle_game_process_exit(999);
@@ -17406,7 +17406,7 @@ mod tests {
         assert_ne!(
             core.store
                 .read(|cfg| cfg.profiles.mode("Balanced").fan.control_mode),
-            FanControlMode::Max
+            preysense_contracts::FanControlMode::Max
         );
         core.shutdown();
         let _ = fs::remove_dir_all(&dir);
@@ -17574,7 +17574,7 @@ mod tests {
         core.handle_hw_view_action(HwViewAction::SelectFanMode(FanControlMode::Max));
         assert_eq!(
             core.store.snapshot().profiles.performance.fan.control_mode,
-            FanControlMode::Max
+            preysense_contracts::FanControlMode::Max
         );
         assert_eq!(core.backend.simulator().unwrap().fan_mode, active_fan);
         assert_eq!(
@@ -18793,7 +18793,9 @@ mod tests {
         let (mut core, dir) = simulated_test_core("turbo_tab_and_drs_pending");
         core.open_window(WindowSurfaceId::Dashboard);
         core.handle_view_action(ViewAction::SetPowerMode(PowerMode::Turbo));
-        core.handle_view_action(ViewAction::SetFanControlMode(FanControlMode::Max));
+        core.handle_view_action(ViewAction::SetFanControlMode(
+            preysense_contracts::FanControlMode::Max,
+        ));
         assert_eq!(core.state.active_mode, PowerMode::Turbo);
 
         core.handle_view_action(ViewAction::SelectDashboardTab(DashboardRailTab::Settings));
@@ -18805,7 +18807,7 @@ mod tests {
         assert_eq!(
             core.store
                 .read(|cfg| cfg.profiles.mode("Turbo").fan.control_mode),
-            FanControlMode::Max
+            preysense_contracts::FanControlMode::Max
         );
 
         core.pending_gpu_tile = Some(GpuModeTile::Dgpu);

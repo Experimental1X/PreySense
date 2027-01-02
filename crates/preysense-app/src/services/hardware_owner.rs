@@ -763,10 +763,14 @@ mod tests {
 
     #[test]
     fn runtime_slot_try_get_returns_none_while_parked_without_panicking() {
+        let cfg = preysense_core::hardware_runtime::HardwareRuntimeConfig::new(
+            "PH315-52",
+            Arc::new(preysense_core::SystemClock::new()),
+        );
+        let subsystems = preysense_core::hardware_runtime::RuntimeSubsystems::production_lazy(&cfg);
         let (rt, _rx) =
             preysense_core::hardware_runtime::HardwareRuntimeFactory::open_with_subsystems(
-                Default::default(),
-                Default::default(),
+                cfg, subsystems,
             );
         let mut slot = RuntimeSlot::new(Box::new(rt));
         assert!(slot.is_locally_owned());
