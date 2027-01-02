@@ -18770,6 +18770,7 @@ mod tests {
         assert_eq!(report.gpu_display.current_gpu_mode.as_deref(), Some("dGPU"));
 
         core.last_battery_cal_status = Some((0x03, RuntimeCapabilityState::Available));
+        core.last_battery_charge_limit_supported = Some(true);
         let snap = core.build_settings_snapshot(&core.store.shared_snapshot());
         assert!(snap.battery_charge_limit_available);
 
